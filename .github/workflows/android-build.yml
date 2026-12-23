@@ -3,9 +3,13 @@ name: Build Alexandrina APK
 on:
   push:
     branches: [ main ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -34,3 +38,21 @@ jobs:
         with:
           name: Alexandrina-APK
           path: app/build/outputs/apk/release/app-release.apk
+
+      - name: Publish GitHub Release with APK
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" == "main" ]]; then
+            TAG="v1.0.0"
+          fi
+          cp app/build/outputs/apk/release/app-release.apk "Alexandrina-${TAG}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "Alexandrina-${TAG}.apk" --clobber
+          else
+            gh release create "$TAG" "Alexandrina-${TAG}.apk" \
+              --title "Alexandrina ${TAG}" \
+              --notes "APK compilado automáticamente desde GitHub Actions para Alexandrina (Android, Kotlin + Jetpack Compose). Descarga Alexandrina-${TAG}.apk para instalarlo en tu teléfono."
+          fi
