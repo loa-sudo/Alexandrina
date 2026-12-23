@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Alexandrina</string>
+    <string name="notification_channel_playback">Reproducción de audiolibros</string>
+    <string name="notification_channel_playback_desc">Controles de lectura por voz y audiolibros en segundo plano</string>
+</resources>

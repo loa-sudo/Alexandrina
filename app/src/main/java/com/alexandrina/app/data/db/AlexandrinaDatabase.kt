@@ -1,0 +1,226 @@
+package com.alexandrina.app.data.db
+
+import android.content.Context
+import androidx.room.Dao
+import androidx.room.Database
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Room
+import androidx.room.RoomDatabase
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface BookDao {
+    @Query("SELECT * FROM books ORDER BY lastOpenedAt DESC, addedAt DESC")
+    fun observeAll(): Flow<List<BookEntity>>
+
+    @Query("SELECT * FROM books ORDER BY lastOpenedAt DESC, addedAt DESC")
+    suspend fun getAll(): List<BookEntity>
+
+    @Query("SELECT * FROM books WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): BookEntity?
+
+    @Query("SELECT * FROM books WHERE id = :id LIMIT 1")
+    fun observeById(id: String): Flow<BookEntity?>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(book: BookEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(books: List<BookEntity>)
+
+    @Update
+    suspend fun update(book: BookEntity)
+
+    @Query("DELETE FROM books WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("UPDATE books SET isMissingFile = :missing WHERE id = :id")
+    suspend fun setMissing(id: String, missing: Boolean)
+
+    @Query(
+        """
+        UPDATE books SET
+            currentChapterIndex = :chapterIndex,
+            currentSentenceIndex = :sentenceIndex,
+            currentAudioPositionMs = :audioPositionMs,
+            progressPercent = :progressPercent,
+            listenedSeconds = listenedSeconds + :extraSec,
+            lastOpenedAt = :lastOpenedAt
+        WHERE id = :bookId
+        """
+    )
+    suspend fun updateProgress(
+        bookId: String,
+        chapterIndex: Int,
+        sentenceIndex: Int,
+        audioPositionMs: Long,
+        progressPercent: Float,
+        extraSec: Long,
+        lastOpenedAt: Long
+    )
+}
+
+@Dao
+interface ChapterDao {
+    @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    fun observeForBook(bookId: String): Flow<List<ChapterEntity>>
+
+    @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
+    suspend fun getForBook(bookId: String): List<ChapterEntity>
+
+    @Query("SELECT * FROM chapters WHERE bookId = :bookId AND chapterIndex = :index LIMIT 1")
+    suspend fun getChapter(bookId: String, index: Int): ChapterEntity?
+
+    @Query("SELECT * FROM chapters")
+    suspend fun getAll(): List<ChapterEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(chapters: List<ChapterEntity>)
+
+    @Query("DELETE FROM chapters WHERE bookId = :bookId")
+    suspend fun deleteForBook(bookId: String)
+
+    @Query(
+        """
+        UPDATE chapters SET
+            lastSentenceIndex = :sentenceIndex,
+            progress = MAX(progress, :progress),
+            completed = completed OR :completed
+        WHERE bookId = :bookId AND chapterIndex = :chapterIndex
+        """
+    )
+    suspend fun updateChapterProgress(
+        bookId: String,
+        chapterIndex: Int,
+        sentenceIndex: Int,
+        progress: Float,
+        completed: Boolean
+    )
+}
+
+@Dao
+interface ShelfDao {
+    @Query("SELECT * FROM shelves ORDER BY sortOrder ASC, createdAt ASC")
+    fun observeAll(): Flow<List<ShelfEntity>>
+
+    @Query("SELECT * FROM shelves ORDER BY sortOrder ASC, createdAt ASC")
+    suspend fun getAll(): List<ShelfEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(shelf: ShelfEntity)
+
+    @Query("DELETE FROM shelves WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("SELECT * FROM book_shelf_cross_ref")
+    fun observeAllMemberships(): Flow<List<BookShelfCrossRef>>
+
+    @Query("SELECT * FROM book_shelf_cross_ref")
+    suspend fun getAllMemberships(): List<BookShelfCrossRef>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun addBookToShelf(ref: BookShelfCrossRef)
+
+    @Query("DELETE FROM book_shelf_cross_ref WHERE bookId = :bookId AND shelfId = :shelfId")
+    suspend fun removeBookFromShelf(bookId: String, shelfId: String)
+
+    @Query("DELETE FROM book_shelf_cross_ref WHERE bookId = :bookId")
+    suspend fun clearBookMemberships(bookId: String)
+}
+
+@Dao
+interface BookmarkDao {
+    @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
+    fun observeAll(): Flow<List<BookmarkEntity>>
+
+    @Query("SELECT * FROM bookmarks ORDER BY createdAt DESC")
+    suspend fun getAll(): List<BookmarkEntity>
+
+    @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY chapterIndex ASC, sentenceIndex ASC")
+    fun observeForBook(bookId: String): Flow<List<BookmarkEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(bookmark: BookmarkEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(bookmarks: List<BookmarkEntity>)
+
+    @Query("DELETE FROM bookmarks WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM bookmarks")
+    suspend fun clearAll()
+}
+
+@Dao
+interface HistoryDao {
+    @Query("SELECT * FROM listening_history ORDER BY timestamp DESC")
+    fun observeAll(): Flow<List<ListeningHistoryEntity>>
+
+    @Query("SELECT * FROM listening_history ORDER BY timestamp DESC LIMIT 400")
+    suspend fun getAll(): List<ListeningHistoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: ListeningHistoryEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entries: List<ListeningHistoryEntity>)
+
+    @Query("DELETE FROM listening_history")
+    suspend fun clearAll()
+}
+
+@Dao
+interface CustomFontDao {
+    @Query("SELECT * FROM custom_fonts ORDER BY addedAt DESC")
+    fun observeAll(): Flow<List<CustomFontEntity>>
+
+    @Query("SELECT * FROM custom_fonts ORDER BY addedAt DESC")
+    suspend fun getAll(): List<CustomFontEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(font: CustomFontEntity)
+
+    @Query("DELETE FROM custom_fonts WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Database(
+    entities = [
+        BookEntity::class,
+        ChapterEntity::class,
+        ShelfEntity::class,
+        BookShelfCrossRef::class,
+        BookmarkEntity::class,
+        ListeningHistoryEntity::class,
+        CustomFontEntity::class
+    ],
+    version = 1,
+    exportSchema = false
+)
+abstract class AlexandrinaDatabase : RoomDatabase() {
+    abstract fun bookDao(): BookDao
+    abstract fun chapterDao(): ChapterDao
+    abstract fun shelfDao(): ShelfDao
+    abstract fun bookmarkDao(): BookmarkDao
+    abstract fun historyDao(): HistoryDao
+    abstract fun customFontDao(): CustomFontDao
+
+    companion object {
+        @Volatile
+        private var INSTANCE: AlexandrinaDatabase? = null
+
+        fun getInstance(context: Context): AlexandrinaDatabase {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: Room.databaseBuilder(
+                    context.applicationContext,
+                    AlexandrinaDatabase::class.java,
+                    "alexandrina.db"
+                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+            }
+        }
+    }
+}
