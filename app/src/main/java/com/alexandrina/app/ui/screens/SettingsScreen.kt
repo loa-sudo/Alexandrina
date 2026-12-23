@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -28,7 +29,6 @@ import androidx.compose.material.icons.rounded.FontDownload
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -42,11 +42,17 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,7 +68,7 @@ fun SettingsScreen(
     prefs: AppPreferences,
     customFonts: List<CustomFontEntity>,
     voices: List<DeviceVoiceInfo>,
-    onUpdatePrefs: ((AppPreferences) -> AppPreferences) -> Unit,
+    onUpdatePrefs: (syncTts: Boolean, (AppPreferences) -> AppPreferences) -> Unit,
     onPickFolder: () -> Unit,
     onRescanFolder: () -> Unit,
     onImportCustomFont: () -> Unit,
@@ -139,7 +145,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(6.dp))
                 ToggleRow("Escanear al abrir la app", prefs.autoScanOnLaunch) { c ->
-                    onUpdatePrefs { it.copy(autoScanOnLaunch = c) }
+                    onUpdatePrefs(false) { it.copy(autoScanOnLaunch = c) }
                 }
             }
         }
@@ -160,7 +166,7 @@ fun SettingsScreen(
                                     color = if (selected) palette.accent else palette.outline,
                                     shape = RoundedCornerShape(14.dp)
                                 )
-                                .clickable { onUpdatePrefs { it.copy(paletteId = p.id) } }
+                                .clickable { onUpdatePrefs(false) { it.copy(paletteId = p.id) } }
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -182,7 +188,7 @@ fun SettingsScreen(
                     listOf(2, 3, 4).forEach { cols ->
                         FilterChip(
                             selected = prefs.gridColumns == cols,
-                            onClick = { onUpdatePrefs { it.copy(gridColumns = cols) } },
+                            onClick = { onUpdatePrefs(false) { it.copy(gridColumns = cols) } },
                             label = { Text("$cols columnas") }
                         )
                     }
@@ -192,12 +198,19 @@ fun SettingsScreen(
 
         // 3. Fonts & Reading Comfort
         item {
+            var draftFontSize by remember(prefs.fontSizeSp) { mutableFloatStateOf(prefs.fontSizeSp) }
+            var draftLineHeight by remember(prefs.lineHeightMultiplier) { mutableFloatStateOf(prefs.lineHeightMultiplier) }
+            val previewAlign = when (prefs.textAlignMode) {
+                "CENTER" -> TextAlign.Center
+                "JUSTIFY" -> TextAlign.Justify
+                else -> TextAlign.Start
+            }
             SettingsCard("Fuentes y lectura", "Elige entre las tipografías editoriales incluidas o carga tus propios archivos .ttf / .otf.") {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(FontRegistry.allOptions(customFonts), key = { it.id }) { opt ->
                         FilterChip(
                             selected = prefs.readerFontId == opt.id,
-                            onClick = { onUpdatePrefs { it.copy(readerFontId = opt.id) } },
+                            onClick = { onUpdatePrefs(false) { it.copy(readerFontId = opt.id) } },
                             label = { Text(opt.displayName) }
                         )
                     }
@@ -232,47 +245,127 @@ fun SettingsScreen(
                     Text(
                         text = "«Quien escucha un capítulo despacio viaja dos veces.»",
                         fontFamily = activeFont,
-                        fontSize = prefs.fontSizeSp.sp,
-                        lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
+                        fontSize = draftFontSize.sp,
+                        lineHeight = (draftFontSize * draftLineHeight).sp,
+                        fontWeight = if (prefs.readerBold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (prefs.readerItalic) FontStyle.Italic else FontStyle.Normal,
+                        style = androidx.compose.ui.text.TextStyle(fontSynthesis = FontSynthesis.All),
+                        textAlign = previewAlign,
                         color = palette.textPrimary,
-                        modifier = Modifier.padding(14.dp)
+                        modifier = Modifier.fillMaxWidth().padding(14.dp)
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("Tamaño: ${prefs.fontSizeSp.toInt()} sp", style = MaterialTheme.typography.labelLarge)
-                Slider(value = prefs.fontSizeSp, onValueChange = { v -> onUpdatePrefs { it.copy(fontSizeSp = v) } }, valueRange = 14f..28f)
-                Text("Interlineado: ${String.format("%.2f", prefs.lineHeightMultiplier)}", style = MaterialTheme.typography.labelLarge)
-                Slider(value = prefs.lineHeightMultiplier, onValueChange = { v -> onUpdatePrefs { it.copy(lineHeightMultiplier = v) } }, valueRange = 1.3f..2.1f)
+                Text("Alineación del texto", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("LEFT" to "Izquierda", "CENTER" to "Centrado", "JUSTIFY" to "Justificado").forEach { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.textAlignMode == id,
+                            onClick = { onUpdatePrefs(false) { it.copy(textAlignMode = id, justifyText = id == "JUSTIFY") } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = prefs.readerBold,
+                        onClick = { onUpdatePrefs(false) { it.copy(readerBold = !it.readerBold) } },
+                        label = { Text("Negrita", fontWeight = FontWeight.Bold) }
+                    )
+                    FilterChip(
+                        selected = prefs.readerItalic,
+                        onClick = { onUpdatePrefs(false) { it.copy(readerItalic = !it.readerItalic) } },
+                        label = { Text("Itálica", fontStyle = FontStyle.Italic) }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("Tamaño: ${draftFontSize.toInt()} sp", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = draftFontSize,
+                    onValueChange = { draftFontSize = it },
+                    onValueChangeFinished = { onUpdatePrefs(false) { it.copy(fontSizeSp = draftFontSize) } },
+                    valueRange = 12f..34f
+                )
+                Text("Interlineado: ${String.format("%.2f", draftLineHeight)}", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = draftLineHeight,
+                    onValueChange = { draftLineHeight = it },
+                    onValueChangeFinished = { onUpdatePrefs(false) { it.copy(lineHeightMultiplier = draftLineHeight) } },
+                    valueRange = 1.3f..2.2f
+                )
                 ToggleRow("Seguir automáticamente la frase activa", prefs.autoScrollActiveSentence) { c ->
-                    onUpdatePrefs { it.copy(autoScrollActiveSentence = c) }
+                    onUpdatePrefs(false) { it.copy(autoScrollActiveSentence = c) }
                 }
             }
         }
 
-        // 4. Voice & Background Playback
+        // 4. Voice & Background Playback (Spanish only + Expressive Prosody)
         item {
-            SettingsCard("Voz y pantalla apagada", "Alexandrina usa un servicio nativo de reproducción multimedia para seguir leyendo con el teléfono bloqueado.") {
-                Text("Velocidad de narración: ${String.format("%.2f", prefs.speechRate)}×", style = MaterialTheme.typography.labelLarge)
-                Slider(value = prefs.speechRate, onValueChange = { v -> onUpdatePrefs { it.copy(speechRate = v) } }, valueRange = 0.5f..2.25f)
-                Text("Tono: ${String.format("%.2f", prefs.speechPitch)}", style = MaterialTheme.typography.labelLarge)
-                Slider(value = prefs.speechPitch, onValueChange = { v -> onUpdatePrefs { it.copy(speechPitch = v) } }, valueRange = 0.7f..1.3f)
-                Text("Pausa entre párrafos: ${prefs.paragraphPauseMs} ms", style = MaterialTheme.typography.labelLarge)
+            var draftRate by remember(prefs.speechRate) { mutableFloatStateOf(prefs.speechRate) }
+            var draftPitch by remember(prefs.speechPitch) { mutableFloatStateOf(prefs.speechPitch) }
+            var draftPause by remember(prefs.paragraphPauseMs) { mutableFloatStateOf(prefs.paragraphPauseMs.toFloat()) }
+
+            SettingsCard(
+                "Voz en español y narración",
+                "Solo se muestran voces en español instaladas en tu teléfono. La entonación dinámica reduce la monotonía y cuida la batería."
+            ) {
+                Text("Estilo de narración", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "EXPRESSIVE" to "Expresiva",
+                        "NATURAL" to "Natural",
+                        "FLAT" to "Estándar"
+                    ).forEach { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.prosodyMode == id,
+                            onClick = { onUpdatePrefs(true) { it.copy(prosodyMode = id) } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("Velocidad de narración: ${String.format("%.2f", draftRate)}×", style = MaterialTheme.typography.labelLarge)
                 Slider(
-                    value = prefs.paragraphPauseMs.toFloat(),
-                    onValueChange = { v -> onUpdatePrefs { it.copy(paragraphPauseMs = v.toInt()) } },
+                    value = draftRate,
+                    onValueChange = { draftRate = it },
+                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechRate = draftRate) } },
+                    valueRange = 0.5f..2.25f
+                )
+                Text("Tono base: ${String.format("%.2f", draftPitch)}", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = draftPitch,
+                    onValueChange = { draftPitch = it },
+                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechPitch = draftPitch) } },
+                    valueRange = 0.7f..1.3f
+                )
+                Text("Pausa entre párrafos: ${draftPause.toInt()} ms", style = MaterialTheme.typography.labelLarge)
+                Slider(
+                    value = draftPause,
+                    onValueChange = { draftPause = it },
+                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(paragraphPauseMs = draftPause.toInt()) } },
                     valueRange = 0f..1200f
                 )
                 ToggleRow("Avanzar al siguiente capítulo automáticamente", prefs.autoAdvanceChapter) { c ->
-                    onUpdatePrefs { it.copy(autoAdvanceChapter = c) }
+                    onUpdatePrefs(false) { it.copy(autoAdvanceChapter = c) }
                 }
-                ToggleRow("Mostrar voces de todos los idiomas", prefs.showAllVoiceLocales) { c ->
-                    onUpdatePrefs { it.copy(showAllVoiceLocales = c) }
-                }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${voices.size} ${if (voices.size == 1) "voz en español" else "voces en español"}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.textSecondary
+                    )
                     TextButton(onClick = { onPreviewVoice(prefs.ttsVoiceName) }) {
-                        Icon(Icons.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Probar voz (${voices.count { it.isSpanish }} es)")
+                        Text("Probar voz")
                     }
                 }
             }
@@ -282,7 +375,7 @@ fun SettingsScreen(
         item {
             SettingsCard("Respaldos y restauración", "Guarda tu progreso, estanterías, marcadores, historial, ajustes y fuentes propias en un archivo ZIP.") {
                 ToggleRow("Auto-respaldo JSON en tu carpeta de libros", prefs.autoBackupToFolder) { c ->
-                    onUpdatePrefs { it.copy(autoBackupToFolder = c) }
+                    onUpdatePrefs(false) { it.copy(autoBackupToFolder = c) }
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

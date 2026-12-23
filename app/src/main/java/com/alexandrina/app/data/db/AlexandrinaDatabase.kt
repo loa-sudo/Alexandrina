@@ -9,6 +9,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -40,6 +42,12 @@ interface BookDao {
     @Query("UPDATE books SET isMissingFile = :missing WHERE id = :id")
     suspend fun setMissing(id: String, missing: Boolean)
 
+    @Query("UPDATE books SET description = :description WHERE id = :bookId")
+    suspend fun updateDescription(bookId: String, description: String)
+
+    @Query("UPDATE books SET title = :title, author = :author, description = :description WHERE id = :bookId")
+    suspend fun updateMetadata(bookId: String, title: String, author: String, description: String)
+
     @Query(
         """
         UPDATE books SET
@@ -65,17 +73,35 @@ interface BookDao {
 
 @Dao
 interface ChapterDao {
-    @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
-    fun observeForBook(bookId: String): Flow<List<ChapterEntity>>
+    @Query(
+        """
+        SELECT bookId, chapterIndex, title, wordCount, sentenceCount, lastSentenceIndex, progress, completed, audioStartMs, audioEndMs
+        FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
+        """
+    )
+    fun observeSummariesForBook(bookId: String): Flow<List<ChapterSummaryRow>>
 
-    @Query("SELECT * FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC")
-    suspend fun getForBook(bookId: String): List<ChapterEntity>
+    @Query(
+        """
+        SELECT bookId, chapterIndex, title, wordCount, sentenceCount, lastSentenceIndex, progress, completed, audioStartMs, audioEndMs
+        FROM chapters WHERE bookId = :bookId ORDER BY chapterIndex ASC
+        """
+    )
+    suspend fun getSummariesForBook(bookId: String): List<ChapterSummaryRow>
 
-    @Query("SELECT * FROM chapters WHERE bookId = :bookId AND chapterIndex = :index LIMIT 1")
-    suspend fun getChapter(bookId: String, index: Int): ChapterEntity?
+    @Query(
+        """
+        SELECT bookId, chapterIndex, title, wordCount, sentenceCount, lastSentenceIndex, progress, completed, audioStartMs, audioEndMs
+        FROM chapters ORDER BY bookId, chapterIndex ASC
+        """
+    )
+    suspend fun getAllSummaries(): List<ChapterSummaryRow>
 
-    @Query("SELECT * FROM chapters")
-    suspend fun getAll(): List<ChapterEntity>
+    @Query("SELECT paragraphsJson FROM chapters WHERE bookId = :bookId AND chapterIndex = :index LIMIT 1")
+    suspend fun getParagraphsJson(bookId: String, index: Int): String?
+
+    @Query("UPDATE chapters SET paragraphsJson = '' WHERE bookId = :bookId AND chapterIndex = :index")
+    suspend fun clearParagraphsJson(bookId: String, index: Int)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(chapters: List<ChapterEntity>)
@@ -198,7 +224,7 @@ interface CustomFontDao {
         ListeningHistoryEntity::class,
         CustomFontEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AlexandrinaDatabase : RoomDatabase() {
@@ -213,13 +239,27 @@ abstract class AlexandrinaDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: AlexandrinaDatabase? = null
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE bookmarks ADD COLUMN paragraphIndex INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE bookmarks ADD COLUMN startOffset INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE bookmarks ADD COLUMN endOffset INTEGER NOT NULL DEFAULT -1")
+                db.execSQL("ALTER TABLE bookmarks ADD COLUMN entryType TEXT NOT NULL DEFAULT 'BOOKMARK'")
+            }
+        }
+
         fun getInstance(context: Context): AlexandrinaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     AlexandrinaDatabase::class.java,
                     "alexandrina.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

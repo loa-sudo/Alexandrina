@@ -5,6 +5,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,8 +16,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.LibraryBooks
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
@@ -43,6 +44,7 @@ import com.alexandrina.app.service.PlaybackCommandClient
 import com.alexandrina.app.service.PlaybackStateHolder
 import com.alexandrina.app.ui.MainViewModel
 import com.alexandrina.app.ui.components.MiniPlayerBar
+import com.alexandrina.app.ui.screens.BookDetailScreen
 import com.alexandrina.app.ui.screens.BookExperienceScreen
 import com.alexandrina.app.ui.screens.HistoryScreen
 import com.alexandrina.app.ui.screens.LibraryScreen
@@ -91,8 +93,18 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     val customFonts by viewModel.customFonts.collectAsState()
     val scanState by viewModel.scanState.collectAsState()
     val playback by viewModel.playbackState.collectAsState()
-    val activeBookId by viewModel.activeBookId.collectAsState()
+
+    val detailBookId by viewModel.detailBookId.collectAsState()
+    val detailChapters by viewModel.detailChapters.collectAsState()
+    val isParsingDetail by viewModel.isParsingDetail.collectAsState()
+
+    val readerBookId by viewModel.readerBookId.collectAsState()
     val activeBookChapters by viewModel.activeBookChapters.collectAsState()
+    val activeBookParagraphs by viewModel.activeBookParagraphs.collectAsState()
+    val readerChapterIdx by viewModel.readerChapterIndex.collectAsState()
+    val readerSentenceIdx by viewModel.readerSentenceIndex.collectAsState()
+    val isLoadingReader by viewModel.isLoadingReader.collectAsState()
+
     val allChapters by viewModel.allChaptersList.collectAsState()
     val textSearchHits by viewModel.textSearchHits.collectAsState()
     val isSearchingText by viewModel.isSearchingText.collectAsState()
@@ -134,156 +146,261 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
         }
     }
 
-    val activeBook = books.firstOrNull { it.id == activeBookId }
+    val readerBook = books.firstOrNull { it.id == readerBookId }
+    val detailBook = books.firstOrNull { it.id == detailBookId }
 
-    if (activeBook != null) {
-        Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            containerColor = palette.background
-        ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                BookExperienceScreen(
-                    book = activeBook,
-                    chapters = if (playback.currentBook?.id == activeBook.id && playback.chapters.isNotEmpty()) playback.chapters else activeBookChapters,
-                    bookmarks = bookmarks,
-                    customFonts = customFonts,
-                    prefs = prefs,
-                    playback = playback,
-                    initialAudioMode = openInitialAudioMode,
-                    onBack = { viewModel.closeBookExperience() },
-                    onTogglePlay = { PlaybackCommandClient.togglePlay(activity) },
-                    onSkipBack = { PlaybackCommandClient.skipBack(activity) },
-                    onSkipForward = { PlaybackCommandClient.skipForward(activity) },
-                    onPrevChapter = { PlaybackCommandClient.prevChapter(activity) },
-                    onNextChapter = { PlaybackCommandClient.nextChapter(activity) },
-                    onSeekSentence = { chIdx, sIdx ->
-                        PlaybackCommandClient.seekSentence(activity, chIdx, sIdx, autoPlay = true)
-                    },
-                    onSeekPercent = { pct -> PlaybackCommandClient.seekPercent(activity, pct) },
-                    onSetSleepTimer = { mode, mins -> PlaybackCommandClient.setSleepTimer(activity, mode, mins) },
-                    onPreviewVoice = { voiceName -> PlaybackCommandClient.previewVoice(activity, voiceName) },
-                    onUpdatePrefs = { viewModel.updatePreferences(it) },
-                    onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
-                    onSaveBookmark = { chIdx, chTitle, sIdx, posMs, quote, note, color ->
-                        viewModel.saveBookmark(activeBook, chIdx, chTitle, sIdx, posMs, quote, note, color)
-                    },
-                    onDeleteBookmark = { viewModel.deleteBookmark(it) },
-                    onExportBookmarksMd = { b, list -> viewModel.exportBookmarksMarkdown(b, list) }
-                )
+    // Keep reader chapter paragraphs synced when playback auto-advances chapter for the currently open book
+    val isThisBookInPlayback = readerBook != null && playback.currentBook?.id == readerBook.id
+    val effectiveChapterIdx = if (isThisBookInPlayback && (playback.isPlaying || playback.isServiceActive)) {
+        playback.currentChapterIndex
+    } else readerChapterIdx
+    val effectiveSentenceIdx = if (isThisBookInPlayback && (playback.isPlaying || playback.isServiceActive)) {
+        playback.currentSentenceIndex
+    } else readerSentenceIdx
+
+    LaunchedEffect(readerBook?.id, effectiveChapterIdx) {
+        if (readerBook != null && readerBook.format != "AUDIO") {
+            viewModel.loadReaderChapterParagraphs(readerBook.id, effectiveChapterIdx)
+        }
+    }
+
+    when {
+        readerBook != null -> {
+            val effectiveChapters = if (isThisBookInPlayback && playback.chapters.isNotEmpty()) playback.chapters else activeBookChapters
+            BackHandler { viewModel.closeBookExperience() }
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = palette.background
+            ) { innerPadding ->
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    BookExperienceScreen(
+                        book = readerBook,
+                        chapters = effectiveChapters,
+                        paragraphs = activeBookParagraphs,
+                        activeChapterIdx = effectiveChapterIdx,
+                        activeSentenceIdx = effectiveSentenceIdx,
+                        isLoadingReader = isLoadingReader,
+                        bookmarks = bookmarks,
+                        customFonts = customFonts,
+                        prefs = prefs,
+                        playback = playback,
+                        initialAudioMode = openInitialAudioMode,
+                        onBack = { viewModel.closeBookExperience() },
+                        onTogglePlay = {
+                            if (isThisBookInPlayback && playback.isServiceActive) {
+                                PlaybackCommandClient.togglePlay(activity)
+                            } else {
+                                PlaybackCommandClient.openBook(
+                                    context = activity,
+                                    bookId = readerBook.id,
+                                    chapterIndex = effectiveChapterIdx,
+                                    sentenceIndex = effectiveSentenceIdx,
+                                    autoPlay = true
+                                )
+                            }
+                        },
+                        onSkipBack = { PlaybackCommandClient.skipBack(activity) },
+                        onSkipForward = { PlaybackCommandClient.skipForward(activity) },
+                        onPrevChapter = {
+                            if (isThisBookInPlayback && playback.isPlaying) {
+                                PlaybackCommandClient.prevChapter(activity)
+                            } else {
+                                val prev = (effectiveChapterIdx - 1).coerceAtLeast(0)
+                                viewModel.moveReadingBookmarkQuietly(readerBook, prev, 0, effectiveChapters)
+                            }
+                        },
+                        onNextChapter = {
+                            if (isThisBookInPlayback && playback.isPlaying) {
+                                PlaybackCommandClient.nextChapter(activity)
+                            } else {
+                                val next = (effectiveChapterIdx + 1).coerceAtMost((effectiveChapters.size - 1).coerceAtLeast(0))
+                                viewModel.moveReadingBookmarkQuietly(readerBook, next, 0, effectiveChapters)
+                            }
+                        },
+                        onSeekSentencePlaying = { chIdx, sIdx ->
+                            if (isThisBookInPlayback && playback.isServiceActive) {
+                                PlaybackCommandClient.seekSentence(activity, chIdx, sIdx, autoPlay = true)
+                            } else {
+                                PlaybackCommandClient.openBook(activity, readerBook.id, chIdx, sIdx, autoPlay = true)
+                            }
+                        },
+                        onMoveBookmarkQuietly = { chIdx, sIdx ->
+                            viewModel.moveReadingBookmarkQuietly(readerBook, chIdx, sIdx, effectiveChapters)
+                        },
+                        onSeekPercent = { pct -> PlaybackCommandClient.seekPercent(activity, pct) },
+                        onSetSleepTimer = { mode, mins -> PlaybackCommandClient.setSleepTimer(activity, mode, mins) },
+                        onPreviewVoice = { voiceName -> PlaybackCommandClient.previewVoice(activity, voiceName) },
+                        onRefreshVoices = { PlaybackCommandClient.refreshVoices(activity) },
+                        onUpdatePrefs = { syncTts, transform -> viewModel.updatePreferences(syncTts, transform) },
+                        onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
+                        onSaveHighlightOrNote = { chIdx, chTitle, sIdx, posMs, quote, note, color, pIdx, start, end, type ->
+                            viewModel.saveHighlightOrNote(
+                                readerBook, chIdx, chTitle, sIdx, posMs, quote, note, color, pIdx, start, end, type
+                            )
+                        },
+                        onUpdateBookmarkNote = { id, note, color -> viewModel.updateBookmarkNote(id, note, color) },
+                        onDeleteBookmark = { viewModel.deleteBookmark(it) },
+                        onLookupDictionary = { viewModel.lookupWordInDictionary(it) },
+                        onExportBookmarksMd = { b, list -> viewModel.exportBookmarksMarkdown(b, list) }
+                    )
+                }
             }
         }
-    } else {
-        Scaffold(
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-            containerColor = palette.background,
-            bottomBar = {
-                Column {
-                    if (playback.currentBook != null) {
-                        MiniPlayerBar(
-                            playback = playback,
-                            skipSeconds = prefs.skipSeconds,
-                            onOpen = {
-                                playback.currentBook?.id?.let { id ->
-                                    openInitialAudioMode = true
-                                    viewModel.openBookExperience(id, autoPlay = false)
-                                }
-                            },
-                            onTogglePlay = { PlaybackCommandClient.togglePlay(activity) },
-                            onSkipBack = { PlaybackCommandClient.skipBack(activity) },
-                            onSkipForward = { PlaybackCommandClient.skipForward(activity) }
-                        )
-                    }
-                    NavigationBar(containerColor = palette.surface) {
-                        val items = listOf(
-                            Triple(0, "Biblioteca", Icons.Rounded.LibraryBooks),
-                            Triple(1, "Buscar", Icons.Rounded.Search),
-                            Triple(2, "Historial", Icons.Rounded.History),
-                            Triple(3, "Ajustes", Icons.Rounded.Settings)
-                        )
-                        items.forEach { (idx, label, icon) ->
-                            NavigationBarItem(
-                                selected = currentTab == idx,
-                                onClick = {
-                                    currentTab = idx
-                                    if (idx == 1) viewModel.refreshAllChaptersCache()
+        detailBook != null -> {
+            BackHandler { viewModel.closeBookDetail() }
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = palette.background
+            ) { innerPadding ->
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    BookDetailScreen(
+                        book = detailBook,
+                        chapters = detailChapters,
+                        shelves = shelves,
+                        memberships = memberships,
+                        isParsing = isParsingDetail,
+                        speechRate = prefs.speechRate,
+                        onBack = { viewModel.closeBookDetail() },
+                        onContinueReading = {
+                            openInitialAudioMode = detailBook.format == "AUDIO"
+                            viewModel.openBookExperience(detailBook.id, autoPlay = false)
+                        },
+                        onPlayAudio = {
+                            openInitialAudioMode = true
+                            viewModel.openBookExperience(detailBook.id, autoPlay = true)
+                        },
+                        onOpenChapter = { chIdx, sIdx, autoPlay ->
+                            openInitialAudioMode = autoPlay || detailBook.format == "AUDIO"
+                            viewModel.openBookExperience(detailBook.id, chIdx, sIdx, autoPlay = autoPlay)
+                        },
+                        onToggleBookInShelf = { shelfId, add -> viewModel.toggleBookInShelf(detailBook.id, shelfId, add) },
+                        onCreateShelf = { viewModel.createShelf(it) },
+                        onDeleteBook = { viewModel.deleteBook(detailBook) },
+                        onUpdateMetadata = { t, a, d -> viewModel.updateBookMetadata(detailBook.id, t, a, d) }
+                    )
+                }
+            }
+        }
+        else -> {
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = palette.background,
+                bottomBar = {
+                    Column {
+                        if (playback.currentBook != null) {
+                            MiniPlayerBar(
+                                playback = playback,
+                                skipSeconds = prefs.skipSeconds,
+                                onOpen = {
+                                    playback.currentBook?.id?.let { id ->
+                                        openInitialAudioMode = true
+                                        viewModel.openBookExperience(id, autoPlay = false)
+                                    }
                                 },
-                                icon = { Icon(icon, label) },
-                                label = { Text(label) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = palette.accent,
-                                    selectedTextColor = palette.textPrimary,
-                                    indicatorColor = palette.navIndicator,
-                                    unselectedIconColor = palette.textSecondary,
-                                    unselectedTextColor = palette.textSecondary
-                                )
+                                onTogglePlay = { PlaybackCommandClient.togglePlay(activity) },
+                                onSkipBack = { PlaybackCommandClient.skipBack(activity) },
+                                onSkipForward = { PlaybackCommandClient.skipForward(activity) }
                             )
+                        }
+                        NavigationBar(containerColor = palette.surface) {
+                            val items = listOf(
+                                Triple(0, "Biblioteca", Icons.AutoMirrored.Rounded.LibraryBooks),
+                                Triple(1, "Buscar", Icons.Rounded.Search),
+                                Triple(2, "Historial", Icons.Rounded.History),
+                                Triple(3, "Ajustes", Icons.Rounded.Settings)
+                            )
+                            items.forEach { (idx, label, icon) ->
+                                NavigationBarItem(
+                                    selected = currentTab == idx,
+                                    onClick = {
+                                        currentTab = idx
+                                        if (idx == 1) viewModel.refreshAllChaptersCache()
+                                        if (idx == 3) PlaybackCommandClient.refreshVoices(activity)
+                                    },
+                                    icon = { Icon(icon, label) },
+                                    label = { Text(label) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = palette.accent,
+                                        selectedTextColor = palette.textPrimary,
+                                        indicatorColor = palette.navIndicator,
+                                        unselectedIconColor = palette.textSecondary,
+                                        unselectedTextColor = palette.textSecondary
+                                    )
+                                )
+                            }
                         }
                     }
                 }
-            }
-        ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
-                when (currentTab) {
-                    0 -> LibraryScreen(
-                        books = books,
-                        shelves = shelves,
-                        memberships = memberships,
-                        prefs = prefs,
-                        scanState = scanState,
-                        currentPlayingBookId = playback.currentBook?.id,
-                        isPlaying = playback.isPlaying,
-                        onPickFolder = { folderPicker.launch(null) },
-                        onRescanFolder = { viewModel.rescanCurrentFolder() },
-                        onImportFiles = { filesPicker.launch(arrayOf("*/*")) },
-                        onLoadSample = { viewModel.loadSampleBook() },
-                        onOpenBook = { book, autoPlay ->
-                            openInitialAudioMode = autoPlay || book.format == "AUDIO"
-                            viewModel.openBookExperience(book.id, autoPlay = autoPlay)
-                        },
-                        onTogglePlayBook = { viewModel.toggleBookPlayback(it) },
-                        onDeleteBook = { viewModel.deleteBook(it) },
-                        onGridColumnsChange = { cols -> viewModel.updatePreferences { it.copy(gridColumns = cols) } },
-                        onCreateShelf = { viewModel.createShelf(it) },
-                        onDeleteShelf = { viewModel.deleteShelf(it) },
-                        onToggleBookInShelf = { bId, sId, add -> viewModel.toggleBookInShelf(bId, sId, add) },
-                        onQuickBackup = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) }
-                    )
-                    1 -> SearchScreen(
-                        books = books,
-                        chapters = allChapters,
-                        bookmarks = bookmarks,
-                        textHits = textSearchHits,
-                        isSearchingText = isSearchingText,
-                        speechRate = prefs.speechRate,
-                        onSearchTextQuery = { viewModel.runDeepTextSearch(it) },
-                        onOpenBook = { book, chIdx, sIdx, autoPlay ->
-                            openInitialAudioMode = autoPlay || book.format == "AUDIO"
-                            viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = autoPlay)
-                        }
-                    )
-                    2 -> HistoryScreen(
-                        books = books,
-                        history = history,
-                        onResumeEntry = { book, chIdx, sIdx ->
-                            openInitialAudioMode = true
-                            viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = true)
-                        },
-                        onClearHistory = { viewModel.clearHistory() }
-                    )
-                    3 -> SettingsScreen(
-                        prefs = prefs,
-                        customFonts = customFonts,
-                        voices = playback.availableVoices,
-                        onUpdatePrefs = { viewModel.updatePreferences(it) },
-                        onPickFolder = { folderPicker.launch(null) },
-                        onRescanFolder = { viewModel.rescanCurrentFolder() },
-                        onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
-                        onDeleteCustomFont = { viewModel.deleteCustomFont(it) },
-                        onPreviewVoice = { PlaybackCommandClient.previewVoice(activity, it) },
-                        onExportBackupZip = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) },
-                        onShareBackupZip = { viewModel.shareBackupZip() },
-                        onRestoreBackup = { backupRestorePicker.launch(arrayOf("application/zip", "application/json", "*/*")) }
-                    )
+            ) { innerPadding ->
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    when (currentTab) {
+                        0 -> LibraryScreen(
+                            books = books,
+                            shelves = shelves,
+                            memberships = memberships,
+                            prefs = prefs,
+                            scanState = scanState,
+                            currentPlayingBookId = playback.currentBook?.id,
+                            isPlaying = playback.isPlaying,
+                            onPickFolder = { folderPicker.launch(null) },
+                            onRescanFolder = { viewModel.rescanCurrentFolder() },
+                            onImportFiles = { filesPicker.launch(arrayOf("*/*")) },
+                            onLoadSample = { viewModel.loadSampleBook() },
+                            onOpenBook = { book, autoPlay ->
+                                if (autoPlay) {
+                                    openInitialAudioMode = true
+                                    viewModel.openBookExperience(book.id, autoPlay = true)
+                                } else {
+                                    viewModel.openBookDetail(book.id)
+                                }
+                            },
+                            onTogglePlayBook = { viewModel.toggleBookPlayback(it) },
+                            onDeleteBook = { viewModel.deleteBook(it) },
+                            onGridColumnsChange = { cols -> viewModel.updatePreferences(false) { it.copy(gridColumns = cols) } },
+                            onCreateShelf = { viewModel.createShelf(it) },
+                            onDeleteShelf = { viewModel.deleteShelf(it) },
+                            onToggleBookInShelf = { bId, sId, add -> viewModel.toggleBookInShelf(bId, sId, add) },
+                            onQuickBackup = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) }
+                        )
+                        1 -> SearchScreen(
+                            books = books,
+                            chapters = allChapters,
+                            bookmarks = bookmarks,
+                            textHits = textSearchHits,
+                            isSearchingText = isSearchingText,
+                            speechRate = prefs.speechRate,
+                            onSearchTextQuery = { viewModel.runDeepTextSearch(it) },
+                            onEnsureBookChaptersLoaded = { bookId -> viewModel.ensureBookParsedNow(bookId) },
+                            onOpenBookDetail = { book -> viewModel.openBookDetail(book.id) },
+                            onOpenChapter = { book, chIdx, sIdx, autoPlay ->
+                                openInitialAudioMode = autoPlay || book.format == "AUDIO"
+                                viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = autoPlay)
+                            }
+                        )
+                        2 -> HistoryScreen(
+                            books = books,
+                            history = history,
+                            onResumeEntry = { book, chIdx, sIdx ->
+                                openInitialAudioMode = true
+                                viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = true)
+                            },
+                            onClearHistory = { viewModel.clearHistory() }
+                        )
+                        3 -> SettingsScreen(
+                            prefs = prefs,
+                            customFonts = customFonts,
+                            voices = playback.availableVoices,
+                            onUpdatePrefs = { syncTts, transform -> viewModel.updatePreferences(syncTts, transform) },
+                            onPickFolder = { folderPicker.launch(null) },
+                            onRescanFolder = { viewModel.rescanCurrentFolder() },
+                            onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
+                            onDeleteCustomFont = { viewModel.deleteCustomFont(it) },
+                            onPreviewVoice = { PlaybackCommandClient.previewVoice(activity, it) },
+                            onExportBackupZip = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) },
+                            onShareBackupZip = { viewModel.shareBackupZip() },
+                            onRestoreBackup = { backupRestorePicker.launch(arrayOf("application/zip", "application/json", "*/*")) }
+                        )
+                    }
                 }
             }
         }

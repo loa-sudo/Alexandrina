@@ -20,7 +20,8 @@ data class DeviceVoiceInfo(
     val label: String,
     val localeTag: String,
     val isSpanish: Boolean,
-    val isOffline: Boolean
+    val isOffline: Boolean,
+    val displayName: String = name
 )
 
 data class PlaybackUiState(
@@ -34,6 +35,7 @@ data class PlaybackUiState(
     val progressPercent: Float = 0f,
     val isPlaying: Boolean = false,
     val isLoading: Boolean = false,
+    val isServiceActive: Boolean = false,
     val statusMessage: String? = null,
     val availableVoices: List<DeviceVoiceInfo> = emptyList(),
     val sleepTimer: SleepTimerState = SleepTimerState.Off,
@@ -55,6 +57,7 @@ object PlaybackStateHolder {
 
 object PlaybackCommandClient {
     const val ACTION_PLAY_BOOK = "com.alexandrina.app.action.PLAY_BOOK"
+    const val ACTION_PLAY = "com.alexandrina.app.action.PLAY"
     const val ACTION_TOGGLE_PLAY = "com.alexandrina.app.action.TOGGLE_PLAY"
     const val ACTION_PAUSE = "com.alexandrina.app.action.PAUSE"
     const val ACTION_SKIP_BACK = "com.alexandrina.app.action.SKIP_BACK"
@@ -79,19 +82,31 @@ object PlaybackCommandClient {
     const val EXTRA_SLEEP_MINUTES = "sleep_minutes"
     const val EXTRA_VOICE_NAME = "voice_name"
 
-    private fun dispatch(context: Context, action: String, extras: Intent.() -> Unit = {}) {
+    private fun dispatch(
+        context: Context,
+        action: String,
+        useForeground: Boolean = false,
+        requireActiveService: Boolean = false,
+        extras: Intent.() -> Unit = {}
+    ) {
+        if (requireActiveService && !PlaybackStateHolder.state.value.isServiceActive) {
+            return
+        }
         val intent = Intent(context, AlexandrinaPlaybackService::class.java).apply {
             this.action = action
             extras()
         }
         try {
-            if (action == ACTION_PLAY_BOOK || action == ACTION_TOGGLE_PLAY || action == ACTION_PREVIEW_VOICE) {
+            if (useForeground) {
                 ContextCompat.startForegroundService(context, intent)
             } else {
                 context.startService(intent)
             }
         } catch (_: Exception) {
-            runCatching { context.startService(intent) }
+            if (!useForeground) {
+                // Only fall back to regular start if caller isn't expecting foreground promise
+                runCatching { context.startService(intent) }
+            }
         }
     }
 
@@ -103,41 +118,105 @@ object PlaybackCommandClient {
         audioPosMs: Long? = null,
         autoPlay: Boolean = false
     ) {
-        dispatch(context, ACTION_PLAY_BOOK) {
+        // Silent reading (autoPlay == false) must NEVER promote or start a foreground service.
+        if (!autoPlay) {
+            if (!PlaybackStateHolder.state.value.isServiceActive) return
+            dispatch(context, ACTION_PLAY_BOOK, useForeground = false, requireActiveService = true) {
+                putExtra(EXTRA_BOOK_ID, bookId)
+                chapterIndex?.let { putExtra(EXTRA_CHAPTER_INDEX, it) }
+                sentenceIndex?.let { putExtra(EXTRA_SENTENCE_INDEX, it) }
+                audioPosMs?.let { putExtra(EXTRA_AUDIO_POS_MS, it) }
+                putExtra(EXTRA_AUTO_PLAY, false)
+            }
+            return
+        }
+        dispatch(context, ACTION_PLAY_BOOK, useForeground = true) {
             putExtra(EXTRA_BOOK_ID, bookId)
             chapterIndex?.let { putExtra(EXTRA_CHAPTER_INDEX, it) }
             sentenceIndex?.let { putExtra(EXTRA_SENTENCE_INDEX, it) }
             audioPosMs?.let { putExtra(EXTRA_AUDIO_POS_MS, it) }
-            putExtra(EXTRA_AUTO_PLAY, autoPlay)
+            putExtra(EXTRA_AUTO_PLAY, true)
         }
     }
 
-    fun togglePlay(context: Context) = dispatch(context, ACTION_TOGGLE_PLAY)
-    fun pause(context: Context) = dispatch(context, ACTION_PAUSE)
-    fun skipBack(context: Context) = dispatch(context, ACTION_SKIP_BACK)
-    fun skipForward(context: Context) = dispatch(context, ACTION_SKIP_FORWARD)
-    fun prevChapter(context: Context) = dispatch(context, ACTION_PREV_CHAPTER)
-    fun nextChapter(context: Context) = dispatch(context, ACTION_NEXT_CHAPTER)
-    fun seekSentence(context: Context, chapterIndex: Int, sentenceIndex: Int, autoPlay: Boolean = true) {
-        dispatch(context, ACTION_SEEK_SENTENCE) {
+    fun play(context: Context) {
+        val currentBookId = PlaybackStateHolder.state.value.currentBook?.id
+        if (PlaybackStateHolder.state.value.isServiceActive) {
+            dispatch(context, ACTION_PLAY, useForeground = true)
+        } else if (currentBookId != null) {
+            openBook(context, currentBookId, autoPlay = true)
+        }
+    }
+
+    fun togglePlay(context: Context) {
+        val st = PlaybackStateHolder.state.value
+        if (st.isPlaying) {
+            dispatch(context, ACTION_PAUSE, useForeground = false, requireActiveService = true)
+        } else {
+            play(context)
+        }
+    }
+
+    fun pause(context: Context) =
+        dispatch(context, ACTION_PAUSE, useForeground = false, requireActiveService = true)
+
+    fun skipBack(context: Context) =
+        dispatch(context, ACTION_SKIP_BACK, useForeground = false, requireActiveService = true)
+
+    fun skipForward(context: Context) =
+        dispatch(context, ACTION_SKIP_FORWARD, useForeground = false, requireActiveService = true)
+
+    fun prevChapter(context: Context) =
+        dispatch(context, ACTION_PREV_CHAPTER, useForeground = false, requireActiveService = true)
+
+    fun nextChapter(context: Context) =
+        dispatch(context, ACTION_NEXT_CHAPTER, useForeground = false, requireActiveService = true)
+
+    fun seekSentence(
+        context: Context,
+        chapterIndex: Int,
+        sentenceIndex: Int,
+        autoPlay: Boolean = false
+    ) {
+        if (!autoPlay && !PlaybackStateHolder.state.value.isServiceActive) return
+        dispatch(
+            context,
+            ACTION_SEEK_SENTENCE,
+            useForeground = autoPlay && !PlaybackStateHolder.state.value.isPlaying,
+            requireActiveService = !autoPlay
+        ) {
             putExtra(EXTRA_CHAPTER_INDEX, chapterIndex)
             putExtra(EXTRA_SENTENCE_INDEX, sentenceIndex)
             putExtra(EXTRA_AUTO_PLAY, autoPlay)
         }
     }
+
     fun seekPercent(context: Context, percent: Float) {
-        dispatch(context, ACTION_SEEK_PERCENT) { putExtra(EXTRA_PERCENT, percent) }
+        dispatch(context, ACTION_SEEK_PERCENT, useForeground = false, requireActiveService = true) {
+            putExtra(EXTRA_PERCENT, percent)
+        }
     }
+
     fun setSleepTimer(context: Context, mode: String, minutes: Int = 0) {
-        dispatch(context, ACTION_SET_SLEEP) {
+        dispatch(context, ACTION_SET_SLEEP, useForeground = false, requireActiveService = true) {
             putExtra(EXTRA_SLEEP_MODE, mode)
             putExtra(EXTRA_SLEEP_MINUTES, minutes)
         }
     }
+
     fun previewVoice(context: Context, voiceName: String) {
-        dispatch(context, ACTION_PREVIEW_VOICE) { putExtra(EXTRA_VOICE_NAME, voiceName) }
+        // App is always in the foreground when tapping preview; avoid foreground service crash!
+        dispatch(context, ACTION_PREVIEW_VOICE, useForeground = false) {
+            putExtra(EXTRA_VOICE_NAME, voiceName)
+        }
     }
-    fun applyTtsConfig(context: Context) = dispatch(context, ACTION_APPLY_TTS_CONFIG)
-    fun refreshVoices(context: Context) = dispatch(context, ACTION_REFRESH_VOICES)
-    fun stop(context: Context) = dispatch(context, ACTION_STOP)
+
+    fun applyTtsConfig(context: Context) =
+        dispatch(context, ACTION_APPLY_TTS_CONFIG, useForeground = false, requireActiveService = true)
+
+    fun refreshVoices(context: Context) =
+        dispatch(context, ACTION_REFRESH_VOICES, useForeground = false)
+
+    fun stop(context: Context) =
+        dispatch(context, ACTION_STOP, useForeground = false, requireActiveService = true)
 }

@@ -26,7 +26,8 @@ object DocumentTextParsers {
             title = fallbackTitle,
             author = "Documento local",
             language = "es",
-            chapters = chapters
+            chapters = chapters,
+            description = SentenceSegmenter.buildFallbackSynopsis(chapters)
         )
     }
 
@@ -144,7 +145,16 @@ object DocumentTextParsers {
         if (finalChapters.isEmpty()) {
             throw IllegalArgumentException("No se encontró texto legible en el HTML")
         }
-        return ParsedBook(title = title, author = author, language = "es", chapters = finalChapters)
+        val metaDesc = doc.selectFirst("meta[name=description]")?.attr("content")
+            ?.let { SentenceSegmenter.cleanText(it) }?.takeIf { it.length >= 25 }
+        val description = metaDesc ?: SentenceSegmenter.buildFallbackSynopsis(finalChapters)
+        return ParsedBook(
+            title = title,
+            author = author,
+            language = "es",
+            chapters = finalChapters,
+            description = description
+        )
     }
 
     fun parseDocxFromFile(docxFile: File, fileName: String): ParsedBook {
@@ -232,7 +242,25 @@ object DocumentTextParsers {
             val finalChapters = if (chapters.size == 1) {
                 splitPlainTextIntoChapters(chapters[0].paragraphs.joinToString("\n\n"), title)
             } else chapters
-            return ParsedBook(title = title, author = author, language = "es", chapters = finalChapters)
+            var coreDescription = ""
+            zip.getEntry("docProps/core.xml")?.let { core ->
+                runCatching {
+                    val coreXml = zip.getInputStream(core).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val coreDoc = Jsoup.parse(coreXml, "", Parser.xmlParser())
+                    coreDescription = coreDoc.selectFirst("dc|description, description")?.text()
+                        ?.let { SentenceSegmenter.cleanText(it) }
+                        ?.takeIf { it.length >= 20 }
+                        .orEmpty()
+                }
+            }
+            val description = coreDescription.ifBlank { SentenceSegmenter.buildFallbackSynopsis(finalChapters) }
+            return ParsedBook(
+                title = title,
+                author = author,
+                language = "es",
+                chapters = finalChapters,
+                description = description
+            )
         }
     }
 
@@ -283,7 +311,19 @@ object DocumentTextParsers {
             if (allP.isEmpty()) throw IllegalArgumentException("No se encontró texto legible en el FB2")
             chapters.add(ParsedChapter(title, allP))
         }
-        return ParsedBook(title = title, author = author, language = language, coverPath = coverPath, chapters = chapters)
+        val annotationText = doc.selectFirst("title-info > annotation")?.let { el ->
+            el.select("p").joinToString("\n\n") { SentenceSegmenter.cleanText(it.text()) }
+                .ifBlank { SentenceSegmenter.cleanText(el.text()) }
+        }?.takeIf { it.length >= 20 }.orEmpty()
+        val description = annotationText.ifBlank { SentenceSegmenter.buildFallbackSynopsis(chapters) }
+        return ParsedBook(
+            title = title,
+            author = author,
+            language = language,
+            coverPath = coverPath,
+            chapters = chapters,
+            description = description
+        )
     }
 
     /** Pure-JVM DOCX paragraph splitter helper used by unit tests too */

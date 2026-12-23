@@ -27,7 +27,15 @@ data class ParsedBook(
     val language: String = "es",
     val coverPath: String? = null,
     val audioDurationMs: Long = 0L,
-    val chapters: List<ParsedChapter>
+    val chapters: List<ParsedChapter>,
+    val description: String = ""
+)
+
+data class LightBookMeta(
+    val title: String,
+    val author: String,
+    val coverPath: String? = null,
+    val description: String = ""
 )
 
 object SentenceSegmenter {
@@ -216,6 +224,29 @@ object SentenceSegmenter {
             .replace(Regex("[ \\t]+\\n"), "\n")
             .replace(Regex("\\n{3,}"), "\n\n")
             .trim()
+    }
+
+    fun buildFallbackSynopsis(chapters: List<ParsedChapter>, maxChars: Int = 620): String {
+        val skippedRe = Regex("(copyright|isbn|todos los derechos|all rights reserved|edici[oó]n digital|indice|contenido)", RegexOption.IGNORE_CASE)
+        val picked = mutableListOf<String>()
+        var total = 0
+        for (ch in chapters.take(3)) {
+            for (p in ch.paragraphs) {
+                val clean = p.replace(whitespaceRegex, " ").trim()
+                if (clean.length < 45) continue
+                if (skippedRe.containsMatchIn(clean) && clean.length < 180) continue
+                picked.add(clean)
+                total += clean.length
+                if (picked.size >= 3 || total >= maxChars) break
+            }
+            if (picked.isNotEmpty()) break
+        }
+        val joined = picked.joinToString("\n\n").trim()
+        if (joined.length <= maxChars) return joined
+        val slice = joined.substring(0, maxChars)
+        val lastPeriod = maxOf(slice.lastIndexOf('.'), slice.lastIndexOf('!'), slice.lastIndexOf('?'))
+        return if (lastPeriod > maxChars / 2) slice.substring(0, lastPeriod + 1)
+        else slice.substringBeforeLast(' ').trimEnd(',', ';', ':') + "…"
     }
 }
 

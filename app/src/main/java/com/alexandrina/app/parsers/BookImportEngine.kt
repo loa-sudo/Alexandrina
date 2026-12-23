@@ -2,10 +2,9 @@ package com.alexandrina.app.parsers
 
 import android.content.Context
 import android.net.Uri
+import com.alexandrina.app.data.ChapterTextStore
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.ChapterEntity
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -16,8 +15,6 @@ object BookImportEngine {
         "pdf", "epub", "docx", "fb2", "txt", "md", "markdown", "html", "htm",
         "mp3", "m4a", "m4b", "wav", "ogg", "aac", "flac"
     )
-
-    private val json = Json { encodeDefaults = true }
 
     fun detectFormat(fileName: String): String? {
         val lower = fileName.lowercase()
@@ -103,11 +100,12 @@ object BookImportEngine {
             val spans = SentenceSegmenter.buildChapterSpans(ch.paragraphs)
             val wc = ch.paragraphs.sumOf { SentenceSegmenter.countWords(it) }
             totalWords += wc
+            ChapterTextStore.writeChapterParagraphs(context, book.id, idx, ch.paragraphs)
             ChapterEntity(
                 bookId = book.id,
                 chapterIndex = idx,
                 title = ch.title,
-                paragraphsJson = json.encodeToString(ch.paragraphs),
+                paragraphsJson = "",
                 wordCount = wc,
                 sentenceCount = spans.size.coerceAtLeast(1),
                 lastSentenceIndex = 0,
@@ -123,6 +121,7 @@ object BookImportEngine {
             author = parsed.author.ifBlank { book.author },
             language = parsed.language,
             coverPath = parsed.coverPath ?: book.coverPath,
+            description = parsed.description.ifBlank { book.description },
             totalChapters = chapters.size.coerceAtLeast(1),
             totalWords = totalWords,
             audioDurationMs = parsed.audioDurationMs,
@@ -133,8 +132,15 @@ object BookImportEngine {
         return updatedBook to chapters
     }
 
-    fun extractLightMetadata(context: Context, uri: Uri, fileName: String, format: String, bookId: String): Triple<String, String, String?> {
+    fun extractLightMetadata(
+        context: Context,
+        uri: Uri,
+        fileName: String,
+        format: String,
+        bookId: String
+    ): LightBookMeta {
         val outDir = coversDir(context)
+        val fallbackTitle = fileName.substringBeforeLast('.').replace(Regex("[_-]+"), " ").trim()
         return when (format) {
             "EPUB" -> {
                 val tmp = runCatching { copyUriToTemp(context, uri, "epub") }.getOrNull()
@@ -145,19 +151,19 @@ object BookImportEngine {
                         tmp.delete()
                     }
                 } else {
-                    Triple(fileName.substringBeforeLast('.').replace(Regex("[_-]+"), " ").trim(), "Autor desconocido", null)
+                    LightBookMeta(fallbackTitle, "Autor desconocido", null, "")
                 }
             }
             "PDF" -> {
                 val cover = PdfBookParser.extractCoverBitmap(context, uri, outDir, bookId)
-                Triple(fileName.substringBeforeLast('.').replace(Regex("[_-]+"), " ").trim(), "Documento PDF", cover)
+                LightBookMeta(fallbackTitle, "Documento PDF", cover, "")
             }
             "AUDIO" -> {
                 val parsed = runCatching { AudioBookParser.parseFromUri(context, uri, fileName, outDir, bookId) }.getOrNull()
-                if (parsed != null) Triple(parsed.title, parsed.author, parsed.coverPath)
-                else Triple(fileName.substringBeforeLast('.').replace(Regex("[_-]+"), " ").trim(), "Audiolibro local", null)
+                if (parsed != null) LightBookMeta(parsed.title, parsed.author, parsed.coverPath, parsed.description)
+                else LightBookMeta(fallbackTitle, "Audiolibro local", null, "")
             }
-            else -> Triple(fileName.substringBeforeLast('.').replace(Regex("[_-]+"), " ").trim(), "Documento local", null)
+            else -> LightBookMeta(fallbackTitle, "Documento local", null, "")
         }
     }
 }

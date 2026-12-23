@@ -3,6 +3,7 @@ package com.alexandrina.app
 import com.alexandrina.app.backup.AlexandrinaBackupPayload
 import com.alexandrina.app.backup.BackupManager
 import com.alexandrina.app.backup.BookProgressBackup
+import com.alexandrina.app.backup.BookmarkBackup
 import com.alexandrina.app.data.db.BookEntity
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -63,5 +64,55 @@ class BackupSerializationTest {
         )
         assertNotNull(matched)
         assertEquals("new_uri_hash", matched?.id)
+    }
+
+    @Test
+    fun roundTripsHighlightFieldsAndDefaultsLegacyBookmarks() {
+        val modern = BookmarkBackup(
+            id = "bm_1",
+            bookId = "book_1",
+            bookTitle = "Noches blancas",
+            chapterIndex = 1,
+            chapterTitle = "Noche primera",
+            sentenceIndex = 4,
+            audioPositionMs = 0L,
+            quote = "un cielo sereno y estrellado",
+            note = "Imagen evocadora",
+            colorTag = "WINE",
+            progressPercent = 25f,
+            createdAt = 1700000000000L,
+            paragraphIndex = 3,
+            startOffset = 10,
+            endOffset = 28,
+            entryType = "HIGHLIGHT"
+        )
+        val encoded = json.encodeToString(modern)
+        val decodedModern = json.decodeFromString<BookmarkBackup>(encoded)
+        assertEquals(3, decodedModern.paragraphIndex)
+        assertEquals(10, decodedModern.startOffset)
+        assertEquals(28, decodedModern.endOffset)
+        assertEquals("HIGHLIGHT", decodedModern.entryType)
+
+        val legacyJson = """
+            {
+              "id": "bm_legacy",
+              "bookId": "book_1",
+              "bookTitle": "Noches blancas",
+              "chapterIndex": 0,
+              "chapterTitle": "Inicio",
+              "sentenceIndex": 2,
+              "audioPositionMs": 0,
+              "quote": "Frase guardada en v1",
+              "note": "",
+              "colorTag": "WINE",
+              "progressPercent": 10.0,
+              "createdAt": 1690000000000
+            }
+        """.trimIndent()
+        val decodedLegacy = json.decodeFromString<BookmarkBackup>(legacyJson)
+        assertEquals(-1, decodedLegacy.paragraphIndex)
+        assertEquals(-1, decodedLegacy.startOffset)
+        assertEquals(-1, decodedLegacy.endOffset)
+        assertEquals("BOOKMARK", decodedLegacy.entryType)
     }
 }

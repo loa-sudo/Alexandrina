@@ -1,8 +1,11 @@
 package com.alexandrina.app.ui.screens
 
+import android.content.Intent
+import android.speech.tts.TextToSpeech
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,18 +24,22 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BorderColor
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FontDownload
 import androidx.compose.material.icons.rounded.Forward10
@@ -41,10 +48,10 @@ import androidx.compose.material.icons.rounded.NightlightRound
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Speed
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,10 +85,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,13 +113,30 @@ import com.alexandrina.app.ui.components.BookCoverView
 import com.alexandrina.app.ui.theme.AlexandrinaPalettes
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
-import kotlinx.serialization.json.Json
+
+private data class SelectionTarget(
+    val paragraphIndex: Int,
+    val paragraphText: String,
+    val initialRange: TextRange,
+    val sentenceIndex: Int
+)
+
+private fun tagColor(tag: String, isDark: Boolean): Color = when (tag.uppercase()) {
+    "AMBER" -> if (isDark) Color(0x66D97706) else Color(0x55F59E0B)
+    "FOREST" -> if (isDark) Color(0x6610B981) else Color(0x4410B981)
+    "SLATE" -> if (isDark) Color(0x6664748B) else Color(0x4464748B)
+    else -> if (isDark) Color(0x66E11D48) else Color(0x409F1239) // WINE
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BookExperienceScreen(
     book: BookEntity,
     chapters: List<ChapterEntity>,
+    paragraphs: List<String>,
+    activeChapterIdx: Int,
+    activeSentenceIdx: Int,
+    isLoadingReader: Boolean,
     bookmarks: List<BookmarkEntity>,
     customFonts: List<CustomFontEntity>,
     prefs: AppPreferences,
@@ -117,44 +148,78 @@ fun BookExperienceScreen(
     onSkipForward: () -> Unit,
     onPrevChapter: () -> Unit,
     onNextChapter: () -> Unit,
-    onSeekSentence: (Int, Int) -> Unit,
+    onSeekSentencePlaying: (Int, Int) -> Unit,
+    onMoveBookmarkQuietly: (Int, Int) -> Unit,
     onSeekPercent: (Float) -> Unit,
     onSetSleepTimer: (String, Int) -> Unit,
     onPreviewVoice: (String) -> Unit,
-    onUpdatePrefs: ((AppPreferences) -> AppPreferences) -> Unit,
+    onRefreshVoices: () -> Unit,
+    onUpdatePrefs: (syncTts: Boolean, (AppPreferences) -> AppPreferences) -> Unit,
     onImportCustomFont: () -> Unit,
-    onSaveBookmark: (Int, String, Int, Long, String, String, String) -> Unit,
+    onSaveHighlightOrNote: (
+        chapterIndex: Int,
+        chapterTitle: String,
+        sentenceIndex: Int,
+        audioPositionMs: Long,
+        quote: String,
+        note: String,
+        colorTag: String,
+        paragraphIndex: Int,
+        startOffset: Int,
+        endOffset: Int,
+        entryType: String
+    ) -> Unit,
+    onUpdateBookmarkNote: (id: String, newNote: String, newColorTag: String) -> Unit,
     onDeleteBookmark: (String) -> Unit,
+    onLookupDictionary: (String) -> Unit,
     onExportBookmarksMd: (BookEntity, List<BookmarkEntity>) -> Unit
 ) {
+    val context = LocalContext.current
     val palette = LocalAlexandrinaPalette.current
     val isAudioFile = book.format == "AUDIO"
-    var isAudioMode by remember(book.id, isAudioFile) { mutableStateOf(isAudioFile || initialAudioMode) }
+    var isAudioMode by remember(book.id, isAudioFile, initialAudioMode) {
+        mutableStateOf(isAudioFile || initialAudioMode)
+    }
     var showChaptersSheet by remember { mutableStateOf(false) }
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var showBookmarkDialog by remember { mutableStateOf(false) }
+    var selectionTarget by remember { mutableStateOf<SelectionTarget?>(null) }
+    var editingBookmark by remember { mutableStateOf<BookmarkEntity?>(null) }
 
-    val json = remember { Json { ignoreUnknownKeys = true } }
-    val activeChapterIdx = if (playback.currentBook?.id == book.id) playback.currentChapterIndex else book.currentChapterIndex
-    val activeSentenceIdx = if (playback.currentBook?.id == book.id) playback.currentSentenceIndex else book.currentSentenceIndex
-    val activeProgressPct = if (playback.currentBook?.id == book.id) playback.progressPercent else book.progressPercent
     val isBookPlaying = playback.currentBook?.id == book.id && playback.isPlaying
+    val activeProgressPct = if (playback.currentBook?.id == book.id) playback.progressPercent else book.progressPercent
     val currentChapter = chapters.getOrNull(activeChapterIdx)
 
-    val paragraphs = remember(currentChapter?.paragraphsJson) {
-        currentChapter?.let {
-            runCatching { json.decodeFromString<List<String>>(it.paragraphsJson) }.getOrDefault(emptyList())
-        }.orEmpty()
-    }
     val spans = remember(paragraphs) { SentenceSegmenter.buildChapterSpans(paragraphs) }
     val spansByPara = remember(spans) { spans.groupBy { it.paragraphIndex } }
     val activeSpan = spans.getOrNull(activeSentenceIdx)
 
     val bookBookmarks = remember(bookmarks, book.id) { bookmarks.filter { it.bookId == book.id } }
+    val chapterHighlights = remember(bookBookmarks, activeChapterIdx) {
+        bookBookmarks.filter {
+            it.chapterIndex == activeChapterIdx &&
+                (it.entryType == "HIGHLIGHT" || it.entryType == "WORD") &&
+                it.paragraphIndex >= 0 &&
+                it.startOffset >= 0 &&
+                it.endOffset > it.startOffset
+        }.groupBy { it.paragraphIndex }
+    }
+    val highlightNotesOnly = remember(bookBookmarks) {
+        bookBookmarks.filter { it.entryType != "WORD" }
+    }
+    val savedWords = remember(bookBookmarks) {
+        bookBookmarks.filter { it.entryType == "WORD" }
+    }
+
     val readerFontFamily = remember(prefs.readerFontId, customFonts) {
         FontRegistry.resolve(prefs.readerFontId, customFonts)
+    }
+    val textAlign = when (prefs.textAlignMode) {
+        "CENTER" -> TextAlign.Center
+        "JUSTIFY" -> TextAlign.Justify
+        else -> TextAlign.Start
     }
 
     val remainingSec = remember(book.totalWords, activeProgressPct, prefs.speechRate, playback.audioDurationMs, playback.currentAudioPositionMs) {
@@ -176,7 +241,7 @@ fun BookExperienceScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(palette.surface)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
+                .padding(horizontal = 4.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
@@ -197,13 +262,30 @@ fun BookExperienceScreen(
                 Text("Audiolibro local", style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
             }
             Spacer(Modifier.weight(1f))
-            if (!isAudioFile) {
-                IconButton(onClick = { showAppearanceSheet = true }) {
-                    Icon(Icons.Rounded.FontDownload, "Apariencia y fuentes", tint = palette.textPrimary)
+            if (!isAudioFile && !isAudioMode) {
+                IconButton(onClick = {
+                    val pIdx = activeSpan?.paragraphIndex ?: 0
+                    val pText = paragraphs.getOrNull(pIdx).orEmpty()
+                    if (pText.isNotBlank()) {
+                        val s = activeSpan?.startInParagraph?.coerceIn(0, pText.length) ?: 0
+                        val e = activeSpan?.endInParagraph?.coerceIn(s, pText.length) ?: pText.length
+                        selectionTarget = SelectionTarget(
+                            paragraphIndex = pIdx,
+                            paragraphText = pText,
+                            initialRange = TextRange(s, e),
+                            sentenceIndex = activeSentenceIdx
+                        )
+                    }
+                }) {
+                    Icon(Icons.Rounded.BorderColor, "Remarcar o diccionario", tint = palette.textPrimary)
                 }
-            }
-            IconButton(onClick = { showBookmarkDialog = true }) {
-                Icon(Icons.Rounded.BookmarkAdd, "Guardar marcador", tint = palette.textPrimary)
+                IconButton(onClick = { showAppearanceSheet = true }) {
+                    Icon(Icons.Rounded.FontDownload, "Tipografía y colores", tint = palette.textPrimary)
+                }
+            } else {
+                IconButton(onClick = { showBookmarkDialog = true }) {
+                    Icon(Icons.Rounded.BookmarkAdd, "Guardar marcador", tint = palette.textPrimary)
+                }
             }
             IconButton(onClick = { showChaptersSheet = true }) {
                 Icon(Icons.AutoMirrored.Rounded.List, "Capítulos y notas", tint = palette.textPrimary)
@@ -211,7 +293,7 @@ fun BookExperienceScreen(
         }
         Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(palette.outline))
 
-        if (playback.isLoading && chapters.isEmpty() && !isAudioFile) {
+        if ((isLoadingReader || playback.isLoading) && chapters.isEmpty() && !isAudioFile) {
             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = palette.accent)
@@ -244,7 +326,7 @@ fun BookExperienceScreen(
                     coverPath = book.coverPath,
                     coverSeed = book.coverSeed,
                     modifier = Modifier
-                        .height(230.dp)
+                        .height(226.dp)
                         .aspectRatio(0.68f)
                         .clip(RoundedCornerShape(16.dp))
                         .border(1.dp, palette.outline, RoundedCornerShape(16.dp))
@@ -395,7 +477,10 @@ fun BookExperienceScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     QuickPill("${String.format("%.2f", prefs.speechRate)}×", Icons.Rounded.Speed) { showVoiceSheet = true }
-                    QuickPill("Voz", Icons.Rounded.VolumeUp) { showVoiceSheet = true }
+                    QuickPill("Voz (ES)", Icons.AutoMirrored.Rounded.VolumeUp) {
+                        onRefreshVoices()
+                        showVoiceSheet = true
+                    }
                     QuickPill(sleepText, Icons.Rounded.NightlightRound, active = playback.sleepTimer !is SleepTimerState.Off) {
                         showSleepSheet = true
                     }
@@ -403,12 +488,12 @@ fun BookExperienceScreen(
                 }
             }
         } else {
-            // === SYNCHRONIZED TEXT READER VIEW ===
+            // === SYNCHRONIZED TEXT READER VIEW (NEVER auto-resumes on tap when paused!) ===
             val listState = rememberLazyListState()
             val activeParagraphIdx = activeSpan?.paragraphIndex ?: 0
 
-            LaunchedEffect(activeParagraphIdx, activeChapterIdx, prefs.autoScrollActiveSentence) {
-                if (prefs.autoScrollActiveSentence && paragraphs.isNotEmpty()) {
+            LaunchedEffect(activeParagraphIdx, activeChapterIdx, prefs.autoScrollActiveSentence, isBookPlaying) {
+                if (prefs.autoScrollActiveSentence && isBookPlaying && paragraphs.isNotEmpty()) {
                     runCatching { listState.animateScrollToItem((activeParagraphIdx + 1).coerceAtLeast(0)) }
                 }
             }
@@ -442,9 +527,29 @@ fun BookExperienceScreen(
 
                 itemsIndexed(paragraphs) { pIdx, paraText ->
                     val paraSpans = spansByPara[pIdx].orEmpty()
-                    val annotated = remember(paraText, paraSpans, activeSentenceIdx, palette, prefs.highlightStyle) {
+                    val savedForPara = chapterHighlights[pIdx].orEmpty()
+                    val isDark = palette.isDark
+
+                    val annotated = remember(paraText, paraSpans, savedForPara, activeSentenceIdx, palette, prefs.highlightStyle, isDark) {
                         buildAnnotatedString {
                             append(paraText)
+                            // Permanent user highlights & saved words
+                            savedForPara.forEach { hl ->
+                                val s = hl.startOffset.coerceIn(0, paraText.length)
+                                val e = hl.endOffset.coerceIn(s, paraText.length)
+                                if (e > s) {
+                                    addStringAnnotation("highlight", hl.id, s, e)
+                                    addStyle(
+                                        SpanStyle(
+                                            background = tagColor(hl.colorTag, isDark),
+                                            textDecoration = if (hl.entryType == "WORD") TextDecoration.Underline else TextDecoration.None
+                                        ),
+                                        s,
+                                        e
+                                    )
+                                }
+                            }
+                            // Active playback / bookmark sentence indicator
                             paraSpans.forEach { sp ->
                                 val isCurrent = sp.index == activeSentenceIdx
                                 val start = sp.startInParagraph.coerceIn(0, paraText.length)
@@ -484,21 +589,58 @@ fun BookExperienceScreen(
                         }
                     }
 
-                    @Suppress("DEPRECATION")
-                    ClickableText(
+                    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+
+                    Text(
                         text = annotated,
                         style = TextStyle(
                             fontFamily = readerFontFamily,
                             fontSize = prefs.fontSizeSp.sp,
                             lineHeight = (prefs.fontSizeSp * prefs.lineHeightMultiplier).sp,
+                            fontWeight = if (prefs.readerBold) FontWeight.Bold else FontWeight.Normal,
+                            fontStyle = if (prefs.readerItalic) FontStyle.Italic else FontStyle.Normal,
+                            fontSynthesis = FontSynthesis.All,
                             color = palette.textPrimary,
-                            textAlign = if (prefs.justifyText) TextAlign.Justify else TextAlign.Start
+                            textAlign = textAlign
                         ),
-                        onClick = { offset ->
-                            val hit = annotated.getStringAnnotations("sentence", offset, offset).firstOrNull()
-                            val idx = hit?.item?.toIntOrNull()
-                            if (idx != null) onSeekSentence(activeChapterIdx, idx)
-                        }
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(annotated, isBookPlaying, activeChapterIdx, pIdx) {
+                                detectTapGestures(
+                                    onTap = { pos ->
+                                        val lr = layoutResult ?: return@detectTapGestures
+                                        val offset = lr.getOffsetForPosition(pos).coerceIn(0, paraText.length)
+                                        val hlHit = annotated.getStringAnnotations("highlight", offset, offset).firstOrNull()
+                                        if (hlHit != null) {
+                                            editingBookmark = bookBookmarks.firstOrNull { it.id == hlHit.item }
+                                            return@detectTapGestures
+                                        }
+                                        val sHit = annotated.getStringAnnotations("sentence", offset, offset).firstOrNull()
+                                        val sIdx = sHit?.item?.toIntOrNull() ?: return@detectTapGestures
+                                        if (isBookPlaying) {
+                                            onSeekSentencePlaying(activeChapterIdx, sIdx)
+                                        } else {
+                                            // Paused: move marker silently — NEVER resume audio!
+                                            onMoveBookmarkQuietly(activeChapterIdx, sIdx)
+                                        }
+                                    },
+                                    onLongPress = { pos ->
+                                        val lr = layoutResult ?: return@detectTapGestures
+                                        val offset = lr.getOffsetForPosition(pos).coerceIn(0, (paraText.length - 1).coerceAtLeast(0))
+                                        val wordRange = runCatching { lr.getWordBoundary(offset) }
+                                            .getOrDefault(TextRange(offset, offset))
+                                        val sHit = annotated.getStringAnnotations("sentence", offset, offset).firstOrNull()
+                                        val sIdx = sHit?.item?.toIntOrNull() ?: activeSentenceIdx
+                                        selectionTarget = SelectionTarget(
+                                            paragraphIndex = pIdx,
+                                            paragraphText = paraText,
+                                            initialRange = wordRange,
+                                            sentenceIndex = sIdx
+                                        )
+                                    }
+                                )
+                            },
+                        onTextLayout = { layoutResult = it }
                     )
                 }
 
@@ -537,7 +679,7 @@ fun BookExperienceScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -547,12 +689,18 @@ fun BookExperienceScreen(
                                 color = palette.textPrimary
                             )
                             Text(
-                                text = "Toca una frase para escuchar desde ahí",
+                                text = if (isBookPlaying) "Toca una frase para saltar · Mantén para remarcar"
+                                else "Pausado · Mantén para remarcar o buscar palabra",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = palette.textSecondary
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                        IconButton(onClick = { showVoiceSheet = true }) {
+                        IconButton(onClick = { showBookmarkDialog = true }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Rounded.BookmarkAdd, "Guardar marcador", tint = palette.textSecondary, modifier = Modifier.size(20.dp))
+                        }
+                        IconButton(onClick = { onRefreshVoices(); showVoiceSheet = true }, modifier = Modifier.size(40.dp)) {
                             Text(
                                 "${String.format("%.1f", prefs.speechRate)}×",
                                 style = MaterialTheme.typography.labelLarge,
@@ -578,94 +726,254 @@ fun BookExperienceScreen(
         }
     }
 
-    // === Chapters & Bookmarks Sheet ===
+    // === Free Selection / Highlight / Dictionary Studio Sheet ===
+    selectionTarget?.let { target ->
+        TextSelectionStudioSheet(
+            target = target,
+            chapterIndex = activeChapterIdx,
+            chapterTitle = currentChapter?.title ?: "Capítulo ${activeChapterIdx + 1}",
+            isDark = palette.isDark,
+            onDismiss = { selectionTarget = null },
+            onLookupDictionary = { word ->
+                onLookupDictionary(word)
+            },
+            onSaveWord = { word, start, end ->
+                onSaveHighlightOrNote(
+                    activeChapterIdx,
+                    currentChapter?.title ?: "Capítulo ${activeChapterIdx + 1}",
+                    target.sentenceIndex,
+                    playback.currentAudioPositionMs,
+                    word,
+                    "",
+                    "AMBER",
+                    target.paragraphIndex,
+                    start,
+                    end,
+                    "WORD"
+                )
+                selectionTarget = null
+            },
+            onSaveHighlight = { quote, note, colorTag, start, end ->
+                onSaveHighlightOrNote(
+                    activeChapterIdx,
+                    currentChapter?.title ?: "Capítulo ${activeChapterIdx + 1}",
+                    target.sentenceIndex,
+                    playback.currentAudioPositionMs,
+                    quote,
+                    note,
+                    colorTag,
+                    target.paragraphIndex,
+                    start,
+                    end,
+                    "HIGHLIGHT"
+                )
+                selectionTarget = null
+            },
+            onPlaceMarkerQuietly = {
+                onMoveBookmarkQuietly(activeChapterIdx, target.sentenceIndex)
+                selectionTarget = null
+            }
+        )
+    }
+
+    // === Edit / Delete Existing Highlight Dialog ===
+    editingBookmark?.let { bm ->
+        var noteText by remember(bm.id) { mutableStateOf(bm.note) }
+        var colorTag by remember(bm.id) { mutableStateOf(bm.colorTag) }
+        AlertDialog(
+            onDismissRequest = { editingBookmark = null },
+            title = { Text(if (bm.entryType == "WORD") "Palabra guardada" else "Frase remarcada") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("«${bm.quote}»", fontFamily = readerFontFamily, fontSize = 14.sp, color = palette.textPrimary)
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it },
+                        label = { Text("Nota o significado (opcional)") },
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf("WINE" to "Vino", "AMBER" to "Ámbar", "FOREST" to "Bosque", "SLATE" to "Pizarra")) { (id, lbl) ->
+                            FilterChip(selected = colorTag == id, onClick = { colorTag = id }, label = { Text(lbl) })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { onLookupDictionary(bm.quote) }) {
+                            Icon(Icons.Rounded.Search, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Diccionario")
+                        }
+                        TextButton(onClick = {
+                            onDeleteBookmark(bm.id)
+                            editingBookmark = null
+                        }) { Text("Eliminar", color = palette.danger) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    onUpdateBookmarkNote(bm.id, noteText, colorTag)
+                    editingBookmark = null
+                }) { Text("Guardar") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingBookmark = null }) { Text("Cerrar") }
+            }
+        )
+    }
+
+    // === 3-Tab Drawer: Capítulos | Remarcados | Vocabulario ===
     if (showChaptersSheet) {
         var sheetTab by remember { mutableIntStateOf(0) }
         var filterCh by remember { mutableStateOf("") }
         ModalBottomSheet(onDismissRequest = { showChaptersSheet = false }, containerColor = palette.surface) {
-            Column(modifier = Modifier.fillMaxWidth().height(500.dp)) {
+            Column(modifier = Modifier.fillMaxWidth().height(520.dp)) {
                 TabRow(selectedTabIndex = sheetTab, containerColor = palette.surface) {
                     Tab(selected = sheetTab == 0, onClick = { sheetTab = 0 }, text = { Text("Capítulos (${chapters.size})") })
-                    Tab(selected = sheetTab == 1, onClick = { sheetTab = 1 }, text = { Text("Notas (${bookBookmarks.size})") })
+                    Tab(selected = sheetTab == 1, onClick = { sheetTab = 1 }, text = { Text("Remarcados (${highlightNotesOnly.size})") })
+                    Tab(selected = sheetTab == 2, onClick = { sheetTab = 2 }, text = { Text("Palabras (${savedWords.size})") })
                 }
-                if (sheetTab == 0) {
-                    if (chapters.size > 5) {
-                        OutlinedTextField(
-                            value = filterCh,
-                            onValueChange = { filterCh = it },
-                            placeholder = { Text("Filtrar capítulos…") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
-                    }
-                    val list = if (filterCh.isBlank()) chapters else chapters.filter { it.title.contains(filterCh, true) }
-                    LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        items(list, key = { it.chapterIndex }) { ch ->
-                            val isCurrent = ch.chapterIndex == activeChapterIdx
-                            val est = if (ch.audioEndMs > ch.audioStartMs) (ch.audioEndMs - ch.audioStartMs) / 1000L
-                            else SentenceSegmenter.estimateSecondsFromWords(ch.wordCount, prefs.speechRate)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (isCurrent) palette.accentContainer else Color.Transparent)
-                                    .clickable {
-                                        onSeekSentence(ch.chapterIndex, if (ch.completed) 0 else ch.lastSentenceIndex)
-                                        showChaptersSheet = false
-                                    }
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (ch.completed) {
-                                    Icon(Icons.Rounded.CheckCircle, null, tint = palette.success, modifier = Modifier.size(20.dp))
-                                } else {
-                                    Text("${ch.chapterIndex + 1}", style = MaterialTheme.typography.labelLarge, color = if (isCurrent) palette.accent else palette.textSecondary)
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(ch.title, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    Text("${SentenceSegmenter.formatDuration(est)} · ${(ch.progress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                }
-                            }
+                when (sheetTab) {
+                    0 -> {
+                        if (chapters.size > 5) {
+                            OutlinedTextField(
+                                value = filterCh,
+                                onValueChange = { filterCh = it },
+                                placeholder = { Text("Filtrar capítulos…") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
                         }
-                    }
-                } else {
-                    if (bookBookmarks.isNotEmpty()) {
-                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.End) {
-                            OutlinedButton(onClick = { onExportBookmarksMd(book, bookBookmarks) }) {
-                                Icon(Icons.Rounded.FileDownload, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Exportar .md")
-                            }
-                        }
-                    }
-                    if (bookBookmarks.isEmpty()) {
-                        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                            Text("Aún no hay marcadores en este libro.", color = palette.textSecondary)
-                        }
-                    } else {
-                        LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(bookBookmarks, key = { it.id }) { bm ->
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = palette.background,
+                        val list = if (filterCh.isBlank()) chapters else chapters.filter { it.title.contains(filterCh, true) }
+                        LazyColumn(contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            items(list, key = { it.chapterIndex }) { ch ->
+                                val isCurrent = ch.chapterIndex == activeChapterIdx
+                                val est = if (ch.audioEndMs > ch.audioStartMs) (ch.audioEndMs - ch.audioStartMs) / 1000L
+                                else SentenceSegmenter.estimateSecondsFromWords(ch.wordCount, prefs.speechRate)
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .border(1.dp, palette.outline, RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isCurrent) palette.accentContainer else Color.Transparent)
                                         .clickable {
-                                            onSeekSentence(bm.chapterIndex, bm.sentenceIndex)
+                                            val targetSent = if (ch.completed) 0 else ch.lastSentenceIndex
+                                            if (isBookPlaying) onSeekSentencePlaying(ch.chapterIndex, targetSent)
+                                            else onMoveBookmarkQuietly(ch.chapterIndex, targetSent)
                                             showChaptersSheet = false
                                         }
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
-                                        Text("«${bm.quote}»", fontFamily = readerFontFamily, fontSize = 14.sp, color = palette.textPrimary, maxLines = 3, overflow = TextOverflow.Ellipsis)
-                                        if (bm.note.isNotBlank()) {
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(bm.note, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                                    if (ch.completed) {
+                                        Icon(Icons.Rounded.CheckCircle, null, tint = palette.success, modifier = Modifier.size(20.dp))
+                                    } else {
+                                        Text("${ch.chapterIndex + 1}", style = MaterialTheme.typography.labelLarge, color = if (isCurrent) palette.accent else palette.textSecondary)
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(ch.title, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        Text("${SentenceSegmenter.formatDuration(est)} · ${(ch.progress * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            onSeekSentencePlaying(ch.chapterIndex, if (ch.completed) 0 else ch.lastSentenceIndex)
+                                            showChaptersSheet = false
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.PlayArrow, "Escuchar", tint = palette.accent, modifier = Modifier.size(20.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    1 -> {
+                        if (bookBookmarks.isNotEmpty()) {
+                            Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.End) {
+                                OutlinedButton(onClick = { onExportBookmarksMd(book, bookBookmarks) }) {
+                                    Icon(Icons.Rounded.FileDownload, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Exportar .md")
+                                }
+                            }
+                        }
+                        if (highlightNotesOnly.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Text("Mantén presionado cualquier texto para remarcar una frase libremente.", color = palette.textSecondary, textAlign = TextAlign.Center)
+                            }
+                        } else {
+                            LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(highlightNotesOnly, key = { it.id }) { bm ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = palette.background,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, palette.outline, RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                if (isBookPlaying) onSeekSentencePlaying(bm.chapterIndex, bm.sentenceIndex)
+                                                else onMoveBookmarkQuietly(bm.chapterIndex, bm.sentenceIndex)
+                                                showChaptersSheet = false
+                                            }
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(tagColor(bm.colorTag, palette.isDark))
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                            ) {
+                                                Text("«${bm.quote}»", fontFamily = readerFontFamily, fontSize = 14.sp, color = palette.textPrimary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (bm.note.isNotBlank()) {
+                                                Spacer(Modifier.height(5.dp))
+                                                Text(bm.note, style = MaterialTheme.typography.bodyMedium, color = palette.textSecondary)
+                                            }
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                                Text("${bm.chapterTitle} · ${SentenceSegmenter.formatPercent(bm.progressPercent)}", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                                Row {
+                                                    IconButton(onClick = { editingBookmark = bm }, modifier = Modifier.size(30.dp)) {
+                                                        Icon(Icons.Rounded.Edit, "Editar", tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                                                    }
+                                                    IconButton(onClick = { onDeleteBookmark(bm.id) }, modifier = Modifier.size(30.dp)) {
+                                                        Icon(Icons.Rounded.DeleteOutline, "Eliminar", tint = palette.danger, modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                            }
                                         }
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                            Text("${bm.chapterTitle} · ${SentenceSegmenter.formatPercent(bm.progressPercent)}", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
-                                            IconButton(onClick = { onDeleteBookmark(bm.id) }, modifier = Modifier.size(30.dp)) {
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else -> {
+                        if (savedWords.isEmpty()) {
+                            Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Text("Mantén presionada cualquier palabra para guardarla o buscarla en el diccionario.", color = palette.textSecondary, textAlign = TextAlign.Center)
+                            }
+                        } else {
+                            LazyColumn(contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(savedWords, key = { it.id }) { w ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = palette.background,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .border(1.dp, palette.outline, RoundedCornerShape(12.dp))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(w.quote, fontFamily = readerFontFamily, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = palette.textPrimary)
+                                                Text(w.note.ifBlank { w.chapterTitle }, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                            }
+                                            IconButton(onClick = { onLookupDictionary(w.quote) }, modifier = Modifier.size(34.dp)) {
+                                                Icon(Icons.Rounded.Search, "Buscar en diccionario", tint = palette.accent, modifier = Modifier.size(19.dp))
+                                            }
+                                            IconButton(onClick = { onDeleteBookmark(w.id) }, modifier = Modifier.size(34.dp)) {
                                                 Icon(Icons.Rounded.DeleteOutline, "Eliminar", tint = palette.danger, modifier = Modifier.size(18.dp))
                                             }
                                         }
@@ -679,62 +987,113 @@ fun BookExperienceScreen(
         }
     }
 
-    // === Voice & Speed Sheet ===
+    // === Voice & Prosody Sheet (Spanish ONLY) ===
     if (showVoiceSheet) {
+        var draftRate by remember(prefs.speechRate) { mutableFloatStateOf(prefs.speechRate) }
+        var draftPitch by remember(prefs.speechPitch) { mutableFloatStateOf(prefs.speechPitch) }
+
         ModalBottomSheet(onDismissRequest = { showVoiceSheet = false }, containerColor = palette.surface) {
             Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                Text("Velocidad y voz del teléfono", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
-                Spacer(Modifier.height(12.dp))
-                Text("Velocidad: ${String.format("%.2f", prefs.speechRate)}×", style = MaterialTheme.typography.labelLarge)
+                Text("Voz en español y narración", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+                Spacer(Modifier.height(10.dp))
+                Text("Estilo de narración", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        "EXPRESSIVE" to "Expresiva",
+                        "NATURAL" to "Natural",
+                        "FLAT" to "Estándar"
+                    ).forEach { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.prosodyMode == id,
+                            onClick = { onUpdatePrefs(true) { it.copy(prosodyMode = id) } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("Velocidad: ${String.format("%.2f", draftRate)}×", style = MaterialTheme.typography.labelLarge)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(listOf(0.85f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f)) { s ->
                         FilterChip(
-                            selected = kotlin.math.abs(prefs.speechRate - s) < 0.02f,
-                            onClick = { onUpdatePrefs { it.copy(speechRate = s) } },
+                            selected = kotlin.math.abs(draftRate - s) < 0.02f,
+                            onClick = {
+                                draftRate = s
+                                onUpdatePrefs(true) { it.copy(speechRate = s) }
+                            },
                             label = { Text("${s}×") }
                         )
                     }
                 }
                 Slider(
-                    value = prefs.speechRate,
-                    onValueChange = { v -> onUpdatePrefs { it.copy(speechRate = v) } },
+                    value = draftRate,
+                    onValueChange = { draftRate = it },
+                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechRate = draftRate) } },
                     valueRange = 0.5f..2.25f
                 )
-                Text("Tono: ${String.format("%.2f", prefs.speechPitch)}", style = MaterialTheme.typography.labelLarge)
+                Text("Tono base: ${String.format("%.2f", draftPitch)}", style = MaterialTheme.typography.labelLarge)
                 Slider(
-                    value = prefs.speechPitch,
-                    onValueChange = { v -> onUpdatePrefs { it.copy(speechPitch = v) } },
+                    value = draftPitch,
+                    onValueChange = { draftPitch = it },
+                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechPitch = draftPitch) } },
                     valueRange = 0.7f..1.3f
                 )
-                val voices = if (prefs.showAllVoiceLocales) playback.availableVoices
-                else playback.availableVoices.filter { it.isSpanish }.ifEmpty { playback.availableVoices }
 
-                if (voices.isNotEmpty()) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Voces disponibles (${voices.size})", style = MaterialTheme.typography.labelLarge)
-                        TextButton(onClick = { onPreviewVoice(prefs.ttsVoiceName) }) {
-                            Icon(Icons.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Probar")
+                val voices = playback.availableVoices
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Voces en español (${voices.size})", style = MaterialTheme.typography.labelLarge)
+                    TextButton(onClick = { onPreviewVoice(prefs.ttsVoiceName) }) {
+                        Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Probar")
+                    }
+                }
+                if (voices.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.background)
+                            .padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "No se detectaron voces en español descargadas en este teléfono.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = palette.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = {
+                            runCatching {
+                                context.startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                            }
+                        }) {
+                            Text("Instalar voces en español")
                         }
                     }
-                    LazyColumn(modifier = Modifier.height(180.dp)) {
+                } else {
+                    LazyColumn(modifier = Modifier.height(170.dp)) {
                         items(voices, key = { it.name }) { v ->
-                            val selected = prefs.ttsVoiceName == v.name
+                            val selected = prefs.ttsVoiceName == v.name || (prefs.ttsVoiceName.isBlank() && v == voices.first())
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(if (selected) palette.accentContainer else Color.Transparent)
                                     .clickable {
-                                        onUpdatePrefs { it.copy(ttsVoiceName = v.name) }
+                                        onUpdatePrefs(true) { it.copy(ttsVoiceName = v.name) }
                                         onPreviewVoice(v.name)
                                     }
                                     .padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(v.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(v.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(v.label, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                                 }
                             }
@@ -746,11 +1105,18 @@ fun BookExperienceScreen(
         }
     }
 
-    // === Reader Appearance Sheet ===
+    // === Reader Appearance Sheet (Alignment, Bold, Italic, Size -A/+A, Colors, Fonts) ===
     if (showAppearanceSheet) {
+        var draftFontSize by remember(prefs.fontSizeSp) { mutableFloatStateOf(prefs.fontSizeSp) }
+        var draftLineHeight by remember(prefs.lineHeightMultiplier) { mutableFloatStateOf(prefs.lineHeightMultiplier) }
+
         ModalBottomSheet(onDismissRequest = { showAppearanceSheet = false }, containerColor = palette.surface) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                Text("Colores y fuentes de lectura", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text("Colores y tipografía", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
                 Spacer(Modifier.height(10.dp))
                 Text("Paleta", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
                 Spacer(Modifier.height(6.dp))
@@ -758,7 +1124,7 @@ fun BookExperienceScreen(
                     items(AlexandrinaPalettes.all, key = { it.id }) { p ->
                         FilterChip(
                             selected = prefs.paletteId == p.id,
-                            onClick = { onUpdatePrefs { it.copy(paletteId = p.id) } },
+                            onClick = { onUpdatePrefs(false) { it.copy(paletteId = p.id) } },
                             label = { Text(p.name) }
                         )
                     }
@@ -774,27 +1140,78 @@ fun BookExperienceScreen(
                     items(FontRegistry.allOptions(customFonts), key = { it.id }) { f ->
                         FilterChip(
                             selected = prefs.readerFontId == f.id,
-                            onClick = { onUpdatePrefs { it.copy(readerFontId = f.id) } },
+                            onClick = { onUpdatePrefs(false) { it.copy(readerFontId = f.id) } },
                             label = { Text(f.displayName) }
                         )
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Text("Tamaño de texto: ${prefs.fontSizeSp.toInt()} sp", style = MaterialTheme.typography.labelLarge)
+                Text("Alineación", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("LEFT" to "Izquierda", "CENTER" to "Centrado", "JUSTIFY" to "Justificado").forEach { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.textAlignMode == id,
+                            onClick = { onUpdatePrefs(false) { it.copy(textAlignMode = id, justifyText = id == "JUSTIFY") } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = prefs.readerBold,
+                        onClick = { onUpdatePrefs(false) { it.copy(readerBold = !it.readerBold) } },
+                        label = { Text("Negrita", fontWeight = FontWeight.Bold) }
+                    )
+                    FilterChip(
+                        selected = prefs.readerItalic,
+                        onClick = { onUpdatePrefs(false) { it.copy(readerItalic = !it.readerItalic) } },
+                        label = { Text("Itálica", fontStyle = FontStyle.Italic) }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Tamaño: ${draftFontSize.toInt()} sp", style = MaterialTheme.typography.labelLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val next = (draftFontSize - 1f).coerceIn(12f, 34f)
+                                draftFontSize = next
+                                onUpdatePrefs(false) { it.copy(fontSizeSp = next) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) { Text("A-") }
+                        OutlinedButton(
+                            onClick = {
+                                val next = (draftFontSize + 1f).coerceIn(12f, 34f)
+                                draftFontSize = next
+                                onUpdatePrefs(false) { it.copy(fontSizeSp = next) }
+                            },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        ) { Text("A+") }
+                    }
+                }
                 Slider(
-                    value = prefs.fontSizeSp,
-                    onValueChange = { v -> onUpdatePrefs { it.copy(fontSizeSp = v) } },
-                    valueRange = 14f..28f
+                    value = draftFontSize,
+                    onValueChange = { draftFontSize = it },
+                    onValueChangeFinished = { onUpdatePrefs(false) { it.copy(fontSizeSp = draftFontSize) } },
+                    valueRange = 12f..34f
                 )
-                Text("Interlineado: ${String.format("%.2f", prefs.lineHeightMultiplier)}", style = MaterialTheme.typography.labelLarge)
+                Text("Interlineado: ${String.format("%.2f", draftLineHeight)}", style = MaterialTheme.typography.labelLarge)
                 Slider(
-                    value = prefs.lineHeightMultiplier,
-                    onValueChange = { v -> onUpdatePrefs { it.copy(lineHeightMultiplier = v) } },
-                    valueRange = 1.3f..2.1f
+                    value = draftLineHeight,
+                    onValueChange = { draftLineHeight = it },
+                    onValueChangeFinished = { onUpdatePrefs(false) { it.copy(lineHeightMultiplier = draftLineHeight) } },
+                    valueRange = 1.3f..2.2f
                 )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text("Texto justificado", style = MaterialTheme.typography.bodyLarge)
-                    Switch(checked = prefs.justifyText, onCheckedChange = { c -> onUpdatePrefs { it.copy(justifyText = c) } })
+                    Text("Seguir frase activa al escuchar", style = MaterialTheme.typography.bodyLarge)
+                    Switch(checked = prefs.autoScrollActiveSentence, onCheckedChange = { c -> onUpdatePrefs(false) { it.copy(autoScrollActiveSentence = c) } })
                 }
                 Spacer(Modifier.height(18.dp))
             }
@@ -850,8 +1267,8 @@ fun BookExperienceScreen(
                         maxLines = 3
                     )
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("WINE" to "Vino", "AMBER" to "Ámbar", "FOREST" to "Bosque", "SLATE" to "Pizarra").forEach { (id, lbl) ->
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(listOf("WINE" to "Vino", "AMBER" to "Ámbar", "FOREST" to "Bosque", "SLATE" to "Pizarra")) { (id, lbl) ->
                             FilterChip(selected = colorTag == id, onClick = { colorTag = id }, label = { Text(lbl) })
                         }
                     }
@@ -859,14 +1276,18 @@ fun BookExperienceScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    onSaveBookmark(
+                    onSaveHighlightOrNote(
                         activeChapterIdx,
                         currentChapter?.title ?: "Capítulo ${activeChapterIdx + 1}",
                         activeSentenceIdx,
                         playback.currentAudioPositionMs,
                         quote,
                         note,
-                        colorTag
+                        colorTag,
+                        activeSpan?.paragraphIndex ?: -1,
+                        activeSpan?.startInParagraph ?: -1,
+                        activeSpan?.endInParagraph ?: -1,
+                        "BOOKMARK"
                     )
                     showBookmarkDialog = false
                 }) { Text("Guardar") }
@@ -875,6 +1296,197 @@ fun BookExperienceScreen(
                 TextButton(onClick = { showBookmarkDialog = false }) { Text("Cancelar") }
             }
         )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TextSelectionStudioSheet(
+    target: SelectionTarget,
+    chapterIndex: Int,
+    chapterTitle: String,
+    isDark: Boolean,
+    onDismiss: () -> Unit,
+    onLookupDictionary: (String) -> Unit,
+    onSaveWord: (String, Int, Int) -> Unit,
+    onSaveHighlight: (quote: String, note: String, colorTag: String, start: Int, end: Int) -> Unit,
+    onPlaceMarkerQuietly: () -> Unit
+) {
+    val palette = LocalAlexandrinaPalette.current
+    val text = target.paragraphText
+    var tfv by remember(target) {
+        mutableStateOf(
+            TextFieldValue(
+                text = text,
+                selection = TextRange(
+                    target.initialRange.start.coerceIn(0, text.length),
+                    target.initialRange.end.coerceIn(0, text.length)
+                )
+            )
+        )
+    }
+    var note by remember(target) { mutableStateOf("") }
+    var colorTag by remember { mutableStateOf("WINE") }
+
+    val selStart = minOf(tfv.selection.start, tfv.selection.end).coerceIn(0, text.length)
+    val selEnd = maxOf(tfv.selection.start, tfv.selection.end).coerceIn(selStart, text.length)
+    val selectedText = text.substring(selStart, selEnd).trim()
+    val isSingleWord = selectedText.isNotEmpty() && !selectedText.contains(' ')
+
+    fun expandByWord(deltaStart: Int, deltaEnd: Int) {
+        var s = selStart
+        var e = selEnd
+        if (deltaStart < 0 && s > 0) {
+            var i = (s - 1).coerceAtLeast(0)
+            while (i > 0 && text[i].isWhitespace()) i--
+            while (i > 0 && !text[i - 1].isWhitespace()) i--
+            s = i
+        }
+        if (deltaEnd > 0 && e < text.length) {
+            var i = e
+            while (i < text.length && text[i].isWhitespace()) i++
+            while (i < text.length && !text[i].isWhitespace()) i++
+            e = i
+        }
+        tfv = tfv.copy(selection = TextRange(s, e))
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = palette.surface) {
+        Column(
+            modifier = Modifier
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                "Selección libre · $chapterTitle",
+                style = MaterialTheme.typography.titleMedium,
+                color = palette.textPrimary
+            )
+            Text(
+                "Arrastra los controles sobre el texto para elegir cualquier palabra o fragmento, incluso entre signos de puntuación.",
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.textSecondary
+            )
+
+            OutlinedTextField(
+                value = tfv,
+                onValueChange = { incoming ->
+                    // Read-only text while allowing free selection handles
+                    tfv = TextFieldValue(text = text, selection = incoming.selection)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 6
+            )
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            tfv = tfv.copy(selection = TextRange(target.initialRange.start.coerceIn(0, text.length), target.initialRange.end.coerceIn(0, text.length)))
+                        },
+                        label = { Text("Palabra") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = { expandByWord(-1, 0) },
+                        label = { Text("← 1 pal.") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = { expandByWord(0, 1) },
+                        label = { Text("+1 pal. →") }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = false,
+                        onClick = { tfv = tfv.copy(selection = TextRange(0, text.length)) },
+                        label = { Text("Párrafo") }
+                    )
+                }
+            }
+
+            if (selectedText.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = tagColor(colorTag, isDark),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "«${selectedText.take(200)}»",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textPrimary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { if (selectedText.isNotEmpty()) onLookupDictionary(selectedText) },
+                    enabled = selectedText.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Search, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Diccionario")
+                }
+                OutlinedButton(
+                    onClick = { if (selectedText.isNotEmpty()) onSaveWord(selectedText, selStart, selEnd) },
+                    enabled = selectedText.isNotEmpty(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.MenuBook, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (isSingleWord) "Guardar palabra" else "Vocabulario")
+                }
+            }
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(listOf("WINE" to "Vino", "AMBER" to "Ámbar", "FOREST" to "Bosque", "SLATE" to "Pizarra")) { (id, lbl) ->
+                    FilterChip(selected = colorTag == id, onClick = { colorTag = id }, label = { Text(lbl) })
+                }
+            }
+
+            OutlinedTextField(
+                value = note,
+                onValueChange = { note = it },
+                label = { Text("Nota personal (opcional)") },
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Button(
+                onClick = {
+                    if (selectedText.isNotEmpty()) {
+                        onSaveHighlight(selectedText, note, colorTag, selStart, selEnd)
+                    }
+                },
+                enabled = selectedText.isNotEmpty(),
+                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = palette.onAccent),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.BorderColor, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Remarcar y guardar frase")
+            }
+
+            TextButton(
+                onClick = onPlaceMarkerQuietly,
+                modifier = Modifier.align(Alignment.CenterHorizontally)
+            ) {
+                Text("Colocar marcador aquí (sin reproducir)", color = palette.textSecondary)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
     }
 }
 

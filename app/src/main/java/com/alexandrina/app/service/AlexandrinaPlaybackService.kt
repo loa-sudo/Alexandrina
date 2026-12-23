@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -35,6 +36,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.alexandrina.app.MainActivity
 import com.alexandrina.app.R
 import com.alexandrina.app.backup.BackupManager
+import com.alexandrina.app.data.ChapterTextStore
 import com.alexandrina.app.data.db.AlexandrinaDatabase
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.ChapterEntity
@@ -52,7 +54,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -63,6 +64,8 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     companion object {
         private const val CHANNEL_ID = "alexandrina_playback_channel"
         private const val NOTIFICATION_ID = 4041
+        private const val IDLE_SHUTDOWN_MS = 3L * 60L * 1000L
+        private const val MAX_COVER_PX = 256
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -70,6 +73,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private lateinit var prefsRepo: AppPreferencesRepository
     private lateinit var backupManager: BackupManager
     private lateinit var audioManager: AudioManager
+    private lateinit var notificationManager: NotificationManager
     private lateinit var mediaSession: MediaSessionCompat
 
     private var tts: TextToSpeech? = null
@@ -79,11 +83,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var resumeOnFocusGain = false
 
-    private val json = Json { ignoreUnknownKeys = true }
     private val utteranceToken = AtomicLong(0L)
     private var advanceJob: Job? = null
     private var audioTickerJob: Job? = null
     private var sleepTickerJob: Job? = null
+    private var idleShutdownJob: Job? = null
     private var lastBackupAtMs = 0L
 
     private var currentPrefs: AppPreferences = AppPreferences()
@@ -94,7 +98,22 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var currentSentenceIdx = 0
     private var isPlaying = false
     private var pendingAutoPlayAfterTts = false
+    private var pendingPreviewVoiceName: String? = null
     private var sessionStartMs: Long? = null
+    private var lastPlannedPauseMs: Long = 220L
+
+    // Voice & cover caches to avoid per-sentence Binder IPC / disk decoding
+    private var cachedSpanishVoices: List<Voice> = emptyList()
+    private var cachedVoiceName: String? = null
+    private var cachedVoice: Voice? = null
+    private var cachedCoverPath: String? = null
+    private var cachedCoverBitmap: Bitmap? = null
+
+    // Notification throttling keys
+    private var lastNotifBookId: String? = null
+    private var lastNotifChapterIdx: Int = -1
+    private var lastNotifPlaying: Boolean? = null
+    private var lastNotifPercentInt: Int = -1
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -124,6 +143,9 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         prefsRepo = AppPreferencesRepository(applicationContext)
         backupManager = BackupManager(applicationContext, db, prefsRepo)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        PlaybackStateHolder.update { it.copy(isServiceActive = true) }
 
         createNotificationChannel()
         initMediaSession()
@@ -132,7 +154,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
         serviceScope.launch {
             prefsRepo.preferencesFlow.collect { prefs ->
+                val prevVoice = currentPrefs.ttsVoiceName
                 currentPrefs = prefs
+                if (prevVoice != prefs.ttsVoiceName) {
+                    cachedVoiceName = null
+                    cachedVoice = null
+                }
                 exoPlayer?.playbackParameters = PlaybackParameters(prefs.speechRate, prefs.speechPitch)
             }
         }
@@ -146,7 +173,14 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun initTts() {
-        tts = TextToSpeech(applicationContext, this)
+        runCatching {
+            tts = TextToSpeech(applicationContext, this)
+        }.onFailure {
+            ttsReady = false
+            PlaybackStateHolder.update {
+                it.copy(statusMessage = "No se pudo inicializar el motor de voz del teléfono.")
+            }
+        }
     }
 
     override fun onInit(status: Int) {
@@ -177,10 +211,15 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     }
                 }
             })
-            refreshDeviceVoices()
-            if (pendingAutoPlayAfterTts && isPlaying) {
-                pendingAutoPlayAfterTts = false
-                speakCurrentSentence()
+            refreshDeviceVoicesAsync {
+                pendingPreviewVoiceName?.let { pv ->
+                    pendingPreviewVoiceName = null
+                    previewVoice(pv)
+                }
+                if (pendingAutoPlayAfterTts && isPlaying) {
+                    pendingAutoPlayAfterTts = false
+                    speakCurrentSentence()
+                }
             }
         } else {
             ttsReady = false
@@ -190,42 +229,46 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun refreshDeviceVoices() {
-        val engine = tts ?: return
-        val voices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
-        val mapped = voices.map { v ->
-            val locale = v.locale ?: Locale.getDefault()
-            val isSpanish = locale.language.equals("es", ignoreCase = true)
-            val prettyLocale = locale.getDisplayName(Locale("es")).replaceFirstChar { it.uppercase() }
-            DeviceVoiceInfo(
-                name = v.name,
-                label = "${prettyLocale}${if (!v.isNetworkConnectionRequired) " · local" else " · red"}",
-                localeTag = locale.toLanguageTag(),
-                isSpanish = isSpanish,
-                isOffline = !v.isNetworkConnectionRequired
-            )
-        }.sortedWith(
-            compareByDescending<DeviceVoiceInfo> { it.isSpanish }
-                .thenByDescending { it.isOffline }
-                .thenBy { it.label }
-                .thenBy { it.name }
-        )
-        PlaybackStateHolder.update { it.copy(availableVoices = mapped) }
+    private fun refreshDeviceVoicesAsync(onDone: (() -> Unit)? = null) {
+        val engine = tts ?: run {
+            onDone?.invoke()
+            return
+        }
+        serviceScope.launch {
+            val (spanishRaw, friendly) = withContext(Dispatchers.Default) {
+                val rawVoices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+                val spanishOnly = rawVoices.filter { SpeechProsodyEngine.isSpanishVoice(it) }
+                    .sortedWith(
+                        compareByDescending<Voice> { SpeechProsodyEngine.qualityScore(it) }
+                            .thenBy { SpeechProsodyEngine.regionLabel(it.locale ?: Locale("es")) }
+                            .thenBy { it.name }
+                    )
+                val friendlyList = SpeechProsodyEngine.buildFriendlySpanishVoiceList(rawVoices)
+                spanishOnly to friendlyList
+            }
+            cachedSpanishVoices = spanishRaw
+            cachedVoiceName = null
+            cachedVoice = null
+            PlaybackStateHolder.update { it.copy(availableVoices = friendly) }
+            onDone?.invoke()
+        }
     }
 
-    private fun selectVoice(preferredName: String, bookLang: String): Voice? {
-        val engine = tts ?: return null
-        val list = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
-        if (list.isEmpty()) return null
-        if (preferredName.isNotBlank()) {
-            list.firstOrNull { it.name == preferredName }?.let { return it }
+    private fun getCachedSpanishVoice(preferredName: String): Voice? {
+        if (preferredName == cachedVoiceName && cachedVoice != null) {
+            return cachedVoice
         }
-        val langPrefix = bookLang.lowercase().take(2)
-        list.firstOrNull { it.locale.language.equals(langPrefix, true) && !it.isNetworkConnectionRequired }
-            ?.let { return it }
-        list.firstOrNull { it.locale.language.equals(langPrefix, true) }?.let { return it }
-        list.firstOrNull { it.locale.language.equals("es", true) }?.let { return it }
-        return list.firstOrNull()
+        val list = cachedSpanishVoices
+        if (list.isEmpty()) return null
+        val chosen = if (preferredName.isNotBlank()) {
+            list.firstOrNull { it.name == preferredName }
+        } else {
+            null
+        } ?: list.firstOrNull { !it.isNetworkConnectionRequired }
+            ?: list.firstOrNull()
+        cachedVoiceName = preferredName
+        cachedVoice = chosen
+        return chosen
     }
 
     private fun initMediaSession() {
@@ -257,7 +300,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun createNotificationChannel() {
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.notification_channel_playback),
@@ -266,16 +308,16 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             description = getString(R.string.notification_channel_playback_desc)
             setShowBadge(false)
         }
-        nm.createNotificationChannel(channel)
+        notificationManager.createNotificationChannel(channel)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         MediaButtonReceiver.handleIntent(mediaSession, intent)
-        val action = intent?.action ?: return START_STICKY
+        val action = intent?.action ?: return START_NOT_STICKY
 
         when (action) {
             PlaybackCommandClient.ACTION_PLAY_BOOK -> {
-                val bookId = intent.getStringExtra(PlaybackCommandClient.EXTRA_BOOK_ID) ?: return START_STICKY
+                val bookId = intent.getStringExtra(PlaybackCommandClient.EXTRA_BOOK_ID) ?: return START_NOT_STICKY
                 val chOverride = if (intent.hasExtra(PlaybackCommandClient.EXTRA_CHAPTER_INDEX))
                     intent.getIntExtra(PlaybackCommandClient.EXTRA_CHAPTER_INDEX, 0) else null
                 val sentOverride = if (intent.hasExtra(PlaybackCommandClient.EXTRA_SENTENCE_INDEX))
@@ -283,12 +325,28 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 val audioOverride = if (intent.hasExtra(PlaybackCommandClient.EXTRA_AUDIO_POS_MS))
                     intent.getLongExtra(PlaybackCommandClient.EXTRA_AUDIO_POS_MS, 0L) else null
                 val autoPlay = intent.getBooleanExtra(PlaybackCommandClient.EXTRA_AUTO_PLAY, false)
+                if (autoPlay) {
+                    idleShutdownJob?.cancel()
+                    // Promote synchronously on the very first line to prevent ForegroundServiceDidNotStartInTimeException
+                    promoteForeground()
+                }
                 serviceScope.launch {
                     loadAndPrepareBook(bookId, chOverride, sentOverride, audioOverride, autoPlay)
                 }
             }
+            PlaybackCommandClient.ACTION_PLAY -> {
+                idleShutdownJob?.cancel()
+                promoteForeground()
+                resumePlayback()
+            }
             PlaybackCommandClient.ACTION_TOGGLE_PLAY -> {
-                if (isPlaying) pausePlayback(true) else resumePlayback()
+                if (isPlaying) {
+                    pausePlayback(true)
+                } else {
+                    idleShutdownJob?.cancel()
+                    promoteForeground()
+                    resumePlayback()
+                }
             }
             PlaybackCommandClient.ACTION_PAUSE -> pausePlayback(true)
             PlaybackCommandClient.ACTION_SKIP_BACK -> skipBySeconds(-currentPrefs.skipSeconds)
@@ -298,7 +356,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             PlaybackCommandClient.ACTION_SEEK_SENTENCE -> {
                 val chIdx = intent.getIntExtra(PlaybackCommandClient.EXTRA_CHAPTER_INDEX, currentChapterIdx)
                 val sIdx = intent.getIntExtra(PlaybackCommandClient.EXTRA_SENTENCE_INDEX, currentSentenceIdx)
-                val autoPlay = intent.getBooleanExtra(PlaybackCommandClient.EXTRA_AUTO_PLAY, true)
+                val autoPlay = intent.getBooleanExtra(PlaybackCommandClient.EXTRA_AUTO_PLAY, false)
+                if (autoPlay && !isPlaying) {
+                    idleShutdownJob?.cancel()
+                    promoteForeground()
+                }
                 serviceScope.launch { seekToChapterAndSentence(chIdx, sIdx, autoPlay) }
             }
             PlaybackCommandClient.ACTION_SEEK_PERCENT -> {
@@ -311,18 +373,33 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 applySleepTimer(mode, minutes)
             }
             PlaybackCommandClient.ACTION_PREVIEW_VOICE -> {
+                idleShutdownJob?.cancel()
                 val voiceName = intent.getStringExtra(PlaybackCommandClient.EXTRA_VOICE_NAME).orEmpty()
-                previewVoice(voiceName)
+                if (ttsReady && cachedSpanishVoices.isNotEmpty()) {
+                    previewVoice(voiceName)
+                } else {
+                    pendingPreviewVoiceName = voiceName
+                    if (ttsReady) refreshDeviceVoicesAsync {
+                        pendingPreviewVoiceName?.let {
+                            pendingPreviewVoiceName = null
+                            previewVoice(it)
+                        }
+                    }
+                }
             }
             PlaybackCommandClient.ACTION_APPLY_TTS_CONFIG -> {
+                cachedVoiceName = null
+                cachedVoice = null
                 if (isPlaying && currentBook?.format != "AUDIO") {
                     speakCurrentSentence()
                 }
             }
-            PlaybackCommandClient.ACTION_REFRESH_VOICES -> refreshDeviceVoices()
+            PlaybackCommandClient.ACTION_REFRESH_VOICES -> {
+                if (ttsReady) refreshDeviceVoicesAsync()
+            }
             PlaybackCommandClient.ACTION_STOP -> stopAndClear()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private suspend fun loadAndPrepareBook(
@@ -334,13 +411,14 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     ) {
         val prevBook = currentBook
         if (isPlaying && prevBook?.id != bookId) {
-            pausePlayback(recordHistory = true)
+            pausePlayback(recordHistory = true, detachOnly = true)
         }
 
         PlaybackStateHolder.update { it.copy(isLoading = true, statusMessage = null) }
         var book = withContext(Dispatchers.IO) { db.bookDao().getById(bookId) }
         if (book == null) {
             PlaybackStateHolder.update { it.copy(isLoading = false, statusMessage = "Libro no encontrado.") }
+            if (!isPlaying) stopForeground(STOP_FOREGROUND_REMOVE)
             return
         }
 
@@ -354,20 +432,24 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     db.bookDao().upsert(updated)
                     db.chapterDao().deleteForBook(updated.id)
                     db.chapterDao().upsertAll(chs)
-                    updated to chs
+                    updated
                 }
             }
             if (parsed.isFailure) {
                 val err = parsed.exceptionOrNull()?.message ?: "Error al abrir el libro"
                 PlaybackStateHolder.update { it.copy(isLoading = false, statusMessage = err) }
+                if (!isPlaying) stopForeground(STOP_FOREGROUND_REMOVE)
                 return
             }
-            book = parsed.getOrThrow().first
+            book = parsed.getOrThrow()
         }
 
-        val chapters = withContext(Dispatchers.IO) { db.chapterDao().getForBook(book.id) }
+        val chapters = withContext(Dispatchers.IO) {
+            db.chapterDao().getSummariesForBook(book.id).map { it.toChapterEntity() }
+        }
         currentBook = book
         currentChapters = chapters
+        loadCoverBitmapAsync(book.coverPath)
 
         val targetCh = (chOverride ?: book.currentChapterIndex).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
         val targetSent = sentOverride ?: if (chOverride != null) 0 else book.currentSentenceIndex
@@ -382,12 +464,57 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         } else {
             exoPlayer?.pause()
             audioTickerJob?.cancel()
-            loadChapterSpans(targetCh)
+            loadChapterSpansAsync(book.id, targetCh)
             currentSentenceIdx = targetSent.coerceIn(0, (currentSpans.size - 1).coerceAtLeast(0))
             emitState(isLoading = false)
-            if (autoPlay) resumePlayback() else persistProgress(extraSec = 0L)
+            if (autoPlay) {
+                resumePlayback()
+            } else {
+                persistProgress(extraSec = 0L)
+                updateNotificationAndSession(forceNotification = false)
+            }
         }
     }
+
+    private fun loadCoverBitmapAsync(coverPath: String?) {
+        if (coverPath == cachedCoverPath) return
+        cachedCoverPath = coverPath
+        cachedCoverBitmap = null
+        if (coverPath.isNullOrBlank()) return
+        serviceScope.launch {
+            val bmp = withContext(Dispatchers.IO) {
+                decodeSampledCover(coverPath)
+            }
+            if (cachedCoverPath == coverPath) {
+                cachedCoverBitmap = bmp
+                updateNotificationAndSession(forceNotification = true)
+            }
+        }
+    }
+
+    private fun decodeSampledCover(path: String): Bitmap? = runCatching {
+        val file = File(path)
+        if (!file.exists()) return@runCatching null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > MAX_COVER_PX * 2 || bounds.outHeight / sample > MAX_COVER_PX * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val raw = BitmapFactory.decodeFile(path, opts) ?: return@runCatching null
+        if (raw.width <= MAX_COVER_PX && raw.height <= MAX_COVER_PX) {
+            raw
+        } else {
+            val ratio = minOf(MAX_COVER_PX.toFloat() / raw.width, MAX_COVER_PX.toFloat() / raw.height)
+            val w = (raw.width * ratio).toInt().coerceAtLeast(1)
+            val h = (raw.height * ratio).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(raw, w, h, true).also { if (it != raw) raw.recycle() }
+        }
+    }.getOrNull()
 
     private fun prepareExoPlayer(book: BookEntity, positionMs: Long, autoPlay: Boolean) {
         if (exoPlayer == null) {
@@ -407,7 +534,8 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                                     commitHistory(completedChapter = true)
                                     releaseWakeLock()
                                     emitState(isLoading = false)
-                                    updateNotificationAndSession()
+                                    updateNotificationAndSession(forceNotification = true)
+                                    scheduleIdleShutdown()
                                 }
                             } else if (state == Player.STATE_READY) {
                                 val dur = duration.coerceAtLeast(0L)
@@ -419,6 +547,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                         override fun onIsPlayingChanged(playing: Boolean) {
                             this@AlexandrinaPlaybackService.isPlaying = playing
                             if (playing) {
+                                idleShutdownJob?.cancel()
                                 acquireWakeLock()
                                 startAudioTicker()
                             } else {
@@ -426,7 +555,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                                 audioTickerJob?.cancel()
                             }
                             emitState(isLoading = false)
-                            updateNotificationAndSession()
+                            updateNotificationAndSession(forceNotification = true)
                         }
                     })
                 }
@@ -438,10 +567,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         if (positionMs > 0L) player.seekTo(positionMs)
         emitState(isLoading = false)
         if (autoPlay) {
+            idleShutdownJob?.cancel()
             requestFocus()
             sessionStartMs = System.currentTimeMillis()
-            player.play()
             promoteForeground()
+            player.play()
         }
     }
 
@@ -463,7 +593,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     progressPercent = pct
                 )
                 emitState(isLoading = false)
-                updateNotificationAndSession()
+                updateNotificationAndSession(forceNotification = false)
                 if (++tick % 5 == 0) {
                     persistProgress()
                 }
@@ -472,18 +602,19 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun loadChapterSpans(chapterIndex: Int) {
-        val ch = currentChapters.getOrNull(chapterIndex) ?: run {
-            currentSpans = emptyList()
-            return
+    private suspend fun loadChapterSpansAsync(bookId: String, chapterIndex: Int) {
+        val paragraphs = ChapterTextStore.readChapterParagraphs(applicationContext, db, bookId, chapterIndex)
+        currentSpans = withContext(Dispatchers.Default) {
+            SentenceSegmenter.buildChapterSpans(paragraphs)
         }
-        val paragraphs = runCatching { json.decodeFromString<List<String>>(ch.paragraphsJson) }
-            .getOrDefault(emptyList())
-        currentSpans = SentenceSegmenter.buildChapterSpans(paragraphs)
     }
 
     private fun resumePlayback() {
-        val book = currentBook ?: return
+        val book = currentBook ?: run {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            return
+        }
+        idleShutdownJob?.cancel()
         requestFocus()
         if (sessionStartMs == null) sessionStartMs = System.currentTimeMillis()
         isPlaying = true
@@ -502,7 +633,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             }
         }
         emitState(isLoading = false)
-        updateNotificationAndSession()
+        updateNotificationAndSession(forceNotification = true)
     }
 
     private fun speakCurrentSentence() {
@@ -512,35 +643,47 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
         currentSentenceIdx = currentSentenceIdx.coerceIn(0, currentSpans.lastIndex)
         val span = currentSpans[currentSentenceIdx]
+        val nextSpan = currentSpans.getOrNull(currentSentenceIdx + 1)
+        val sameParagraphNext = nextSpan == null || nextSpan.paragraphIndex == span.paragraphIndex
+
+        val plan = SpeechProsodyEngine.computeProsody(
+            rawText = span.text,
+            isChapterOpening = currentSentenceIdx == 0,
+            sameParagraphNext = sameParagraphNext,
+            baseRate = currentPrefs.speechRate,
+            basePitch = currentPrefs.speechPitch,
+            baseParagraphPauseMs = currentPrefs.paragraphPauseMs,
+            mode = currentPrefs.prosodyMode
+        )
+        lastPlannedPauseMs = plan.postPauseMs
+
         val token = utteranceToken.incrementAndGet()
         val uttId = "$token:${currentChapterIdx}:${currentSentenceIdx}"
 
-        val voice = selectVoice(currentPrefs.ttsVoiceName, book.language)
+        val voice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
         if (voice != null) {
             runCatching { engine.voice = voice }
         } else {
             runCatching { engine.language = Locale("es", "ES") }
         }
-        engine.setSpeechRate(currentPrefs.speechRate)
-        engine.setPitch(currentPrefs.speechPitch)
-        engine.speak(span.text, TextToSpeech.QUEUE_FLUSH, null, uttId)
+        engine.setSpeechRate(plan.rate)
+        engine.setPitch(plan.pitch)
+        val textToSpeak = plan.spokenText.ifBlank { span.text }
+        engine.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, uttId)
 
-        if (currentSentenceIdx % 3 == 0 || currentSentenceIdx == 0 || currentSentenceIdx == currentSpans.lastIndex) {
+        if (currentSentenceIdx % 5 == 0 || currentSentenceIdx == 0 || currentSentenceIdx == currentSpans.lastIndex) {
             serviceScope.launch { persistProgress() }
         }
         emitState(isLoading = false)
-        updateNotificationAndSession()
+        updateNotificationAndSession(forceNotification = false)
     }
 
     private suspend fun handleSentenceFinished() {
         if (!isPlaying || currentBook?.format == "AUDIO") return
-        val prevSpan = currentSpans.getOrNull(currentSentenceIdx)
         val nextIdx = currentSentenceIdx + 1
 
         if (nextIdx < currentSpans.size) {
-            val nextSpan = currentSpans[nextIdx]
-            val sameParagraph = prevSpan?.paragraphIndex == nextSpan.paragraphIndex
-            val pauseMs = if (sameParagraph) 20L else currentPrefs.paragraphPauseMs.toLong()
+            val pauseMs = lastPlannedPauseMs.coerceIn(20L, 1800L)
             currentSentenceIdx = nextIdx
             advanceJob?.cancel()
             advanceJob = serviceScope.launch {
@@ -548,7 +691,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 if (isPlaying) speakCurrentSentence()
             }
         } else {
-            // Chapter completed!
+            // Chapter completed
             persistProgress(completedChapter = true)
             commitHistory(completedChapter = true)
 
@@ -564,12 +707,14 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 return
             }
 
-            if (currentPrefs.autoAdvanceChapter && currentChapterIdx + 1 < currentChapters.size) {
+            val book = currentBook
+            if (book != null && currentPrefs.autoAdvanceChapter && currentChapterIdx + 1 < currentChapters.size) {
                 currentChapterIdx += 1
                 currentSentenceIdx = 0
-                loadChapterSpans(currentChapterIdx)
+                loadChapterSpansAsync(book.id, currentChapterIdx)
                 persistProgress()
                 emitState(statusMessage = "Siguiente: ${currentChapters.getOrNull(currentChapterIdx)?.title.orEmpty()}")
+                updateNotificationAndSession(forceNotification = true)
                 speakCurrentSentence()
             } else {
                 pausePlayback(recordHistory = false)
@@ -578,7 +723,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun pausePlayback(recordHistory: Boolean) {
+    private fun pausePlayback(recordHistory: Boolean, detachOnly: Boolean = false) {
         utteranceToken.incrementAndGet()
         advanceJob?.cancel()
         audioTickerJob?.cancel()
@@ -593,15 +738,41 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             maybeAutoBackup()
         }
         emitState(isLoading = false)
-        updateNotificationAndSession()
+        updateNotificationAndSession(forceNotification = true)
         stopForeground(STOP_FOREGROUND_DETACH)
+        if (!detachOnly) scheduleIdleShutdown()
+    }
+
+    private fun scheduleIdleShutdown() {
+        idleShutdownJob?.cancel()
+        idleShutdownJob = serviceScope.launch {
+            delay(IDLE_SHUTDOWN_MS)
+            if (!isPlaying) {
+                persistProgress()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }
     }
 
     private fun stopAndClear() {
-        pausePlayback(recordHistory = true)
+        idleShutdownJob?.cancel()
+        utteranceToken.incrementAndGet()
+        advanceJob?.cancel()
+        audioTickerJob?.cancel()
         sleepTickerJob?.cancel()
+        runCatching { tts?.stop() }
+        exoPlayer?.pause()
+        isPlaying = false
+        releaseWakeLock()
+        abandonFocus()
+        serviceScope.launch {
+            persistProgress()
+            commitHistory(completedChapter = false)
+            maybeAutoBackup()
+        }
         PlaybackStateHolder.update {
-            PlaybackUiState(availableVoices = it.availableVoices)
+            PlaybackUiState(availableVoices = it.availableVoices, isServiceActive = false)
         }
         currentBook = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -660,11 +831,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private suspend fun seekToChapterAndSentence(chapterIdx: Int, sentenceIdx: Int, autoPlay: Boolean) {
+        val book = currentBook ?: return
         if (currentChapters.isEmpty()) return
         val targetCh = chapterIdx.coerceIn(0, currentChapters.lastIndex)
         if (targetCh != currentChapterIdx || currentSpans.isEmpty()) {
             currentChapterIdx = targetCh
-            loadChapterSpans(targetCh)
+            loadChapterSpansAsync(book.id, targetCh)
         }
         currentSentenceIdx = sentenceIdx.coerceIn(0, (currentSpans.size - 1).coerceAtLeast(0))
         persistProgress()
@@ -672,7 +844,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         if (autoPlay) {
             resumePlayback()
         } else {
-            updateNotificationAndSession()
+            updateNotificationAndSession(forceNotification = false)
         }
     }
 
@@ -760,16 +932,30 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private fun previewVoice(voiceName: String) {
         if (!ttsReady) return
         val engine = tts ?: return
-        val v = selectVoice(voiceName, "es")
-        if (v != null) runCatching { engine.voice = v }
-        engine.setSpeechRate(currentPrefs.speechRate)
-        engine.setPitch(currentPrefs.speechPitch)
+        val v = getCachedSpanishVoice(voiceName)
+        if (v != null) {
+            runCatching { engine.voice = v }
+        } else {
+            runCatching { engine.language = Locale("es", "ES") }
+        }
+        val sample = SpeechProsodyEngine.computeProsody(
+            rawText = "Hola. ¿Qué te parece esta voz para escuchar tus libros en Alexandrina? ¡Suena muy natural!",
+            isChapterOpening = false,
+            sameParagraphNext = true,
+            baseRate = currentPrefs.speechRate,
+            basePitch = currentPrefs.speechPitch,
+            baseParagraphPauseMs = currentPrefs.paragraphPauseMs,
+            mode = currentPrefs.prosodyMode
+        )
+        engine.setSpeechRate(sample.rate)
+        engine.setPitch(sample.pitch)
         engine.speak(
-            "Hola. Así suena esta voz al leer tus libros en Alexandrina.",
+            sample.spokenText,
             TextToSpeech.QUEUE_FLUSH,
             null,
             "preview_${System.currentTimeMillis()}"
         )
+        if (!isPlaying) scheduleIdleShutdown()
     }
 
     private suspend fun persistProgress(completedChapter: Boolean = false, extraSec: Long = 0L) {
@@ -822,7 +1008,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     completed = completedChapter || chProgress >= 0.985f
                 )
             }
-            currentChapters = db.chapterDao().getForBook(book.id)
+            currentChapters = db.chapterDao().getSummariesForBook(book.id).map { it.toChapterEntity() }
         }
     }
 
@@ -907,12 +1093,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun updateNotificationAndSession() {
+    private fun updateNotificationAndSession(forceNotification: Boolean) {
         val book = currentBook ?: return
         val chTitle = currentChapters.getOrNull(currentChapterIdx)?.title ?: book.title
-        val coverBmp = book.coverPath?.let { path ->
-            runCatching { if (File(path).exists()) BitmapFactory.decodeFile(path) else null }.getOrNull()
-        }
+        val pctInt = book.progressPercent.toInt()
+        val coverBmp = cachedCoverBitmap
 
         val metadata = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, chTitle)
@@ -944,13 +1129,24 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             .build()
         mediaSession.setPlaybackState(pbState)
 
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification())
+        val changed = forceNotification ||
+            book.id != lastNotifBookId ||
+            currentChapterIdx != lastNotifChapterIdx ||
+            isPlaying != lastNotifPlaying ||
+            pctInt != lastNotifPercentInt
+
+        if (changed) {
+            lastNotifBookId = book.id
+            lastNotifChapterIdx = currentChapterIdx
+            lastNotifPlaying = isPlaying
+            lastNotifPercentInt = pctInt
+            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        }
     }
 
     private fun buildNotification(): Notification {
         val book = currentBook
-        val chTitle = currentChapters.getOrNull(currentChapterIdx)?.title ?: book?.title ?: "Alexandrina"
+        val chTitle = currentChapters.getOrNull(currentChapterIdx)?.title ?: book?.title ?: "Preparando lectura…"
         val pctLabel = SentenceSegmenter.formatPercent(book?.progressPercent ?: 0f)
         val contentIntent = PendingIntent.getActivity(
             this, 1, Intent(this, MainActivity::class.java),
@@ -965,15 +1161,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-        val coverBmp = book?.coverPath?.let { path ->
-            runCatching { if (File(path).exists()) BitmapFactory.decodeFile(path) else null }.getOrNull()
-        }
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_alexandrina)
             .setContentTitle(book?.title ?: "Alexandrina")
             .setContentText("$chTitle · $pctLabel")
-            .setLargeIcon(coverBmp)
+            .setLargeIcon(cachedCoverBitmap)
             .setContentIntent(contentIntent)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
@@ -1045,11 +1237,14 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         advanceJob?.cancel()
         audioTickerJob?.cancel()
         sleepTickerJob?.cancel()
+        idleShutdownJob?.cancel()
+        PlaybackStateHolder.update { it.copy(isServiceActive = false, isPlaying = false) }
         runCatching { tts?.stop(); tts?.shutdown() }
         exoPlayer?.release()
         mediaSession.release()
         releaseWakeLock()
         abandonFocus()
+        cachedCoverBitmap = null
         serviceScope.cancel()
         super.onDestroy()
     }

@@ -137,12 +137,14 @@ object PdfBookParser {
                     )
                 }
 
+                val subjectDesc = info?.subject?.trim()?.takeIf { it.length > 20 }.orEmpty()
                 return ParsedBook(
                     title = title,
                     author = author,
                     language = "es",
                     coverPath = coverPath,
-                    chapters = chapters
+                    chapters = chapters,
+                    description = subjectDesc.ifBlank { SentenceSegmenter.buildFallbackSynopsis(chapters) }
                 )
             }
         }

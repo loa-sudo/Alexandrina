@@ -41,7 +41,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalContext
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.service.PlaybackUiState
@@ -69,8 +71,14 @@ fun BookCoverView(
 ) {
     val file = coverPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0 }
     if (file != null) {
+        val context = LocalContext.current
         AsyncImage(
-            model = file,
+            model = ImageRequest.Builder(context)
+                .data(file)
+                .size(320, 470)
+                .allowRgb565(true)
+                .crossfade(false)
+                .build(),
             contentDescription = "Portada de $title",
             contentScale = ContentScale.Crop,
             modifier = modifier

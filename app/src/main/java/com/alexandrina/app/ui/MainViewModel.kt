@@ -2,18 +2,22 @@ package com.alexandrina.app.ui
 
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alexandrina.app.backup.BackupManager
+import com.alexandrina.app.data.ChapterTextStore
 import com.alexandrina.app.data.FolderScanner
 import com.alexandrina.app.data.db.AlexandrinaDatabase
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.BookShelfCrossRef
 import com.alexandrina.app.data.db.BookmarkEntity
 import com.alexandrina.app.data.db.ChapterEntity
+import com.alexandrina.app.data.db.ChapterSummaryRow
 import com.alexandrina.app.data.db.CustomFontEntity
 import com.alexandrina.app.data.db.ListeningHistoryEntity
 import com.alexandrina.app.data.db.ShelfEntity
@@ -26,14 +30,17 @@ import com.alexandrina.app.service.PlaybackCommandClient
 import com.alexandrina.app.service.PlaybackStateHolder
 import com.alexandrina.app.ui.theme.FontRegistry
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -61,28 +68,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val scanner = FolderScanner(app, db)
     val backupManager = BackupManager(app, db, prefsRepo)
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val scanMutex = Mutex()
+    private val parseMutex = Mutex()
+    private var hasAutoScannedThisSession = false
+    private var indexingJob: Job? = null
+    private var activeChaptersJob: Job? = null
+    private var detailChaptersJob: Job? = null
+    private var activeParagraphsJob: Job? = null
+    private var deepSearchJob: Job? = null
 
     val preferences: StateFlow<AppPreferences> = prefsRepo.preferencesFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, AppPreferences())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppPreferences())
 
     val books: StateFlow<List<BookEntity>> = db.bookDao().observeAll()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val shelves: StateFlow<List<ShelfEntity>> = db.shelfDao().observeAll()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val memberships: StateFlow<List<BookShelfCrossRef>> = db.shelfDao().observeAllMemberships()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val bookmarks: StateFlow<List<BookmarkEntity>> = db.bookmarkDao().observeAll()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val history: StateFlow<List<ListeningHistoryEntity>> = db.historyDao().observeAll()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val customFonts: StateFlow<List<CustomFontEntity>> = db.customFontDao().observeAll()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val playbackState = PlaybackStateHolder.state
 
@@ -95,11 +109,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingBackupPromptUri = MutableStateFlow<Uri?>(null)
     val pendingBackupPromptUri: StateFlow<Uri?> = _pendingBackupPromptUri.asStateFlow()
 
-    private val _activeBookId = MutableStateFlow<String?>(null)
-    val activeBookId: StateFlow<String?> = _activeBookId.asStateFlow()
+    // Book Detail screen state (cover, synopsis, Move/Delete, chapters)
+    private val _detailBookId = MutableStateFlow<String?>(null)
+    val detailBookId: StateFlow<String?> = _detailBookId.asStateFlow()
+
+    private val _detailChapters = MutableStateFlow<List<ChapterSummaryRow>>(emptyList())
+    val detailChapters: StateFlow<List<ChapterSummaryRow>> = _detailChapters.asStateFlow()
+
+    private val _isParsingDetail = MutableStateFlow(false)
+    val isParsingDetail: StateFlow<Boolean> = _isParsingDetail.asStateFlow()
+
+    // Reader / Player experience state
+    private val _readerBookId = MutableStateFlow<String?>(null)
+    val readerBookId: StateFlow<String?> = _readerBookId.asStateFlow()
 
     private val _activeBookChapters = MutableStateFlow<List<ChapterEntity>>(emptyList())
     val activeBookChapters: StateFlow<List<ChapterEntity>> = _activeBookChapters.asStateFlow()
+
+    private val _activeBookParagraphs = MutableStateFlow<List<String>>(emptyList())
+    val activeBookParagraphs: StateFlow<List<String>> = _activeBookParagraphs.asStateFlow()
+
+    private val _readerChapterIndex = MutableStateFlow(0)
+    val readerChapterIndex: StateFlow<Int> = _readerChapterIndex.asStateFlow()
+
+    private val _readerSentenceIndex = MutableStateFlow(0)
+    val readerSentenceIndex: StateFlow<Int> = _readerSentenceIndex.asStateFlow()
+
+    private val _isLoadingReader = MutableStateFlow(false)
+    val isLoadingReader: StateFlow<Boolean> = _isLoadingReader.asStateFlow()
 
     private val _textSearchHits = MutableStateFlow<List<TextSearchHit>>(emptyList())
     val textSearchHits: StateFlow<List<TextSearchHit>> = _textSearchHits.asStateFlow()
@@ -107,18 +144,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isSearchingText = MutableStateFlow(false)
     val isSearchingText: StateFlow<Boolean> = _isSearchingText.asStateFlow()
 
-    private val _allChaptersCache = MutableStateFlow<List<ChapterEntity>>(emptyList())
-    val allChaptersList: StateFlow<List<ChapterEntity>> = _allChaptersCache.asStateFlow()
+    private val _allChaptersCache = MutableStateFlow<List<ChapterSummaryRow>>(emptyList())
+    val allChaptersList: StateFlow<List<ChapterSummaryRow>> = _allChaptersCache.asStateFlow()
 
     init {
         viewModelScope.launch {
             ensureDefaultShelf()
             refreshAllChaptersCache()
             val prefs = prefsRepo.current()
-            if (prefs.autoScanOnLaunch && !prefs.libraryFolderUri.isNullOrBlank()) {
+            if (!hasAutoScannedThisSession && prefs.autoScanOnLaunch && !prefs.libraryFolderUri.isNullOrBlank()) {
+                hasAutoScannedThisSession = true
                 val uri = Uri.parse(prefs.libraryFolderUri)
                 runCatching { scanFolderUri(uri, silentIfEmpty = true) }
             }
+            startBackgroundChapterIndexing()
         }
     }
 
@@ -140,10 +179,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pendingBackupPromptUri.value = null
     }
 
-    fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
+    fun updatePreferences(syncTts: Boolean = true, transform: (AppPreferences) -> AppPreferences) {
         viewModelScope.launch {
             prefsRepo.update(transform)
-            PlaybackCommandClient.applyTtsConfig(app)
+            if (syncTts) {
+                PlaybackCommandClient.applyTtsConfig(app)
+            }
         }
     }
 
@@ -155,6 +196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(libraryFolderUri = treeUri.toString(), libraryFolderName = name)
             }
             scanFolderUri(treeUri, silentIfEmpty = false)
+            startBackgroundChapterIndexing()
         }
     }
 
@@ -164,12 +206,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("Primero selecciona la carpeta donde guardas tus libros.")
             return
         }
-        viewModelScope.launch { scanFolderUri(Uri.parse(uriStr), silentIfEmpty = false) }
+        viewModelScope.launch {
+            scanFolderUri(Uri.parse(uriStr), silentIfEmpty = false)
+            startBackgroundChapterIndexing()
+        }
     }
 
     private suspend fun scanFolderUri(treeUri: Uri, silentIfEmpty: Boolean) {
-        _scanState.value = ScanProgressState(isScanning = true, label = "Explorando carpeta…")
+        if (!scanMutex.tryLock()) return
         try {
+            _scanState.value = ScanProgressState(isScanning = true, label = "Explorando carpeta…")
             val result = scanner.scanFolder(treeUri) { cur, total, fileName ->
                 _scanState.value = ScanProgressState(
                     isScanning = true,
@@ -192,6 +238,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showMessage("No se pudo leer la carpeta: ${e.message ?: "error desconocido"}")
         } finally {
             _scanState.value = ScanProgressState(isScanning = false)
+            scanMutex.unlock()
+        }
+    }
+
+    /**
+     * Gentle low-priority background indexer so Search shows chapters across ALL books
+     * without making the UI sluggish or burning battery.
+     */
+    private fun startBackgroundChapterIndexing() {
+        if (indexingJob?.isActive == true) return
+        indexingJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(1_200L) // Wait until initial UI frame settles
+            val pending = db.bookDao().getAll().filter { !it.isParsed && !it.isMissingFile && !it.isSample }
+            var changedAny = false
+            for (book in pending) {
+                delay(180L)
+                val parsedOk = runCatching {
+                    val result = ensureBookParsedNow(book.id)
+                    result.isNotEmpty()
+                }.getOrDefault(false)
+                if (parsedOk) {
+                    changedAny = true
+                    _allChaptersCache.value = db.chapterDao().getAllSummaries()
+                }
+            }
+            if (changedAny) {
+                _allChaptersCache.value = db.chapterDao().getAllSummaries()
+            }
+        }
+    }
+
+    suspend fun ensureBookParsedNow(bookId: String): List<ChapterSummaryRow> = withContext(Dispatchers.IO) {
+        parseMutex.withLock {
+            val existingSummaries = db.chapterDao().getSummariesForBook(bookId)
+            val book = db.bookDao().getById(bookId) ?: return@withLock emptyList()
+            if (book.isParsed && existingSummaries.isNotEmpty()) {
+                return@withLock existingSummaries
+            }
+            val parsedResult = runCatching {
+                val (updated, chs) = BookImportEngine.parseFullBook(app, book)
+                db.bookDao().upsert(updated)
+                db.chapterDao().deleteForBook(updated.id)
+                db.chapterDao().upsertAll(chs)
+                db.chapterDao().getSummariesForBook(updated.id)
+            }
+            val summaries = parsedResult.getOrDefault(existingSummaries)
+            if (summaries.isNotEmpty()) {
+                _allChaptersCache.value = db.chapterDao().getAllSummaries()
+            }
+            summaries
         }
     }
 
@@ -245,7 +341,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun loadSampleBook() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
-                val (book, chapters) = SampleBookGenerator.createSample()
+                val (book, chapters) = SampleBookGenerator.createSample(app)
                 db.bookDao().upsert(book)
                 db.chapterDao().deleteForBook(book.id)
                 db.chapterDao().upsertAll(chapters)
@@ -255,37 +351,174 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openBookDetail(bookId: String) {
+        _detailBookId.value = bookId
+        detailChaptersJob?.cancel()
+        detailChaptersJob = viewModelScope.launch {
+            _isParsingDetail.value = false
+            val initial = withContext(Dispatchers.IO) { db.chapterDao().getSummariesForBook(bookId) }
+            _detailChapters.value = initial
+
+            val book = withContext(Dispatchers.IO) { db.bookDao().getById(bookId) }
+            if (book != null && (!book.isParsed || initial.isEmpty())) {
+                _isParsingDetail.value = true
+                val parsed = ensureBookParsedNow(bookId)
+                if (_detailBookId.value == bookId) {
+                    _detailChapters.value = parsed
+                }
+                _isParsingDetail.value = false
+            }
+
+            db.chapterDao().observeSummariesForBook(bookId).collect { list ->
+                if (_detailBookId.value == bookId) {
+                    _detailChapters.value = list
+                }
+            }
+        }
+    }
+
+    fun closeBookDetail() {
+        detailChaptersJob?.cancel()
+        _detailBookId.value = null
+        _detailChapters.value = emptyList()
+        _isParsingDetail.value = false
+    }
+
     fun openBookExperience(
         bookId: String,
         chapterIndex: Int? = null,
         sentenceIndex: Int? = null,
         autoPlay: Boolean = false
     ) {
-        _activeBookId.value = bookId
-        PlaybackCommandClient.openBook(
-            context = app,
-            bookId = bookId,
-            chapterIndex = chapterIndex,
-            sentenceIndex = sentenceIndex,
-            autoPlay = autoPlay
-        )
-        viewModelScope.launch {
-            val loaded = withContext(Dispatchers.IO) { db.chapterDao().getForBook(bookId) }
-            _activeBookChapters.value = loaded
-            // Reload after service finishes initial parse if book was unparsed
-            db.chapterDao().observeForBook(bookId).collect { list ->
-                if (_activeBookId.value == bookId) _activeBookChapters.value = list
+        _readerBookId.value = bookId
+        activeChaptersJob?.cancel()
+        activeParagraphsJob?.cancel()
+        _isLoadingReader.value = true
+
+        if (autoPlay) {
+            PlaybackCommandClient.openBook(
+                context = app,
+                bookId = bookId,
+                chapterIndex = chapterIndex,
+                sentenceIndex = sentenceIndex,
+                autoPlay = true
+            )
+        }
+
+        activeChaptersJob = viewModelScope.launch {
+            val book = withContext(Dispatchers.IO) { db.bookDao().getById(bookId) }
+            var summaries = withContext(Dispatchers.IO) { db.chapterDao().getSummariesForBook(bookId) }
+            if (book != null && (!book.isParsed || summaries.isEmpty())) {
+                summaries = ensureBookParsedNow(bookId)
+            }
+            if (_readerBookId.value != bookId) return@launch
+
+            val entities = summaries.map { it.toChapterEntity() }
+            _activeBookChapters.value = entities
+
+            val targetCh = (chapterIndex ?: book?.currentChapterIndex ?: 0)
+                .coerceIn(0, (entities.size - 1).coerceAtLeast(0))
+            val targetSent = (sentenceIndex ?: if (chapterIndex != null) 0 else book?.currentSentenceIndex ?: 0)
+                .coerceAtLeast(0)
+
+            _readerChapterIndex.value = targetCh
+            _readerSentenceIndex.value = targetSent
+
+            if (book?.format != "AUDIO") {
+                loadReaderChapterParagraphs(bookId, targetCh)
+            } else {
+                _activeBookParagraphs.value = emptyList()
+            }
+            _isLoadingReader.value = false
+
+            db.chapterDao().observeSummariesForBook(bookId).collect { list ->
+                if (_readerBookId.value == bookId) {
+                    _activeBookChapters.value = list.map { it.toChapterEntity() }
+                }
+            }
+        }
+    }
+
+    fun loadReaderChapterParagraphs(bookId: String, chapterIndex: Int) {
+        activeParagraphsJob?.cancel()
+        activeParagraphsJob = viewModelScope.launch {
+            val paras = ChapterTextStore.readChapterParagraphs(app, db, bookId, chapterIndex)
+            if (_readerBookId.value == bookId && _readerChapterIndex.value == chapterIndex) {
+                _activeBookParagraphs.value = paras
+            } else if (_readerBookId.value == bookId) {
+                _activeBookParagraphs.value = paras
             }
         }
     }
 
     fun closeBookExperience() {
-        _activeBookId.value = null
+        activeChaptersJob?.cancel()
+        activeParagraphsJob?.cancel()
+        _readerBookId.value = null
+        _activeBookParagraphs.value = emptyList()
+        _isLoadingReader.value = false
+    }
+
+    /**
+     * Moves the reading position / bookmark silently WITHOUT starting or resuming audio playback.
+     */
+    fun moveReadingBookmarkQuietly(
+        book: BookEntity,
+        chapterIndex: Int,
+        sentenceIndex: Int,
+        chapters: List<ChapterEntity>
+    ) {
+        val clampedCh = chapterIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+        val clampedSent = sentenceIndex.coerceAtLeast(0)
+        val chChanged = clampedCh != _readerChapterIndex.value
+
+        _readerChapterIndex.value = clampedCh
+        _readerSentenceIndex.value = clampedSent
+        if (chChanged && book.format != "AUDIO") {
+            loadReaderChapterParagraphs(book.id, clampedCh)
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val pct = SentenceSegmenter.computeBookProgressPercent(
+                chapterWordCounts = chapters.map { it.wordCount },
+                chapterSentenceCounts = chapters.map { it.sentenceCount },
+                currentChapterIndex = clampedCh,
+                currentSentenceIndex = clampedSent,
+                audioDurationMs = book.audioDurationMs,
+                audioPositionMs = book.currentAudioPositionMs
+            )
+            val now = System.currentTimeMillis()
+            db.bookDao().updateProgress(
+                bookId = book.id,
+                chapterIndex = clampedCh,
+                sentenceIndex = clampedSent,
+                audioPositionMs = book.currentAudioPositionMs,
+                progressPercent = pct,
+                extraSec = 0L,
+                lastOpenedAt = now
+            )
+            chapters.getOrNull(clampedCh)?.let { ch ->
+                val chProg = (clampedSent.toFloat() / ch.sentenceCount.coerceAtLeast(1)).coerceIn(0f, 1f)
+                db.chapterDao().updateChapterProgress(
+                    bookId = book.id,
+                    chapterIndex = clampedCh,
+                    sentenceIndex = clampedSent,
+                    progress = chProg,
+                    completed = chProg >= 0.985f
+                )
+            }
+        }
+
+        // Only update the playback service cursor if it's already active for this book — NEVER autoPlay!
+        val pb = playbackState.value
+        if (pb.currentBook?.id == book.id && pb.isServiceActive) {
+            PlaybackCommandClient.seekSentence(app, clampedCh, clampedSent, autoPlay = false)
+        }
     }
 
     fun toggleBookPlayback(book: BookEntity) {
         val current = playbackState.value.currentBook
-        if (current?.id == book.id) {
+        if (current?.id == book.id && playbackState.value.isServiceActive) {
             PlaybackCommandClient.togglePlay(app)
         } else {
             PlaybackCommandClient.openBook(app, book.id, autoPlay = true)
@@ -297,13 +530,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (playbackState.value.currentBook?.id == book.id) {
                 PlaybackCommandClient.stop(app)
             }
+            if (_readerBookId.value == book.id) closeBookExperience()
+            if (_detailBookId.value == book.id) closeBookDetail()
             withContext(Dispatchers.IO) {
                 book.coverPath?.let { runCatching { File(it).delete() } }
+                ChapterTextStore.deleteBookChapters(app, book.id)
                 db.bookDao().deleteById(book.id)
             }
             refreshAllChaptersCache()
             showMessage("Libro quitado de la biblioteca.")
         }
+    }
+
+    fun updateBookMetadata(bookId: String, title: String, author: String, description: String) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        val cleanAuthor = author.trim().ifEmpty { "Autor desconocido" }
+        val cleanDesc = description.trim()
+        viewModelScope.launch(Dispatchers.IO) {
+            db.bookDao().updateMetadata(bookId, cleanTitle, cleanAuthor, cleanDesc)
+        }
+        showMessage("Información del libro actualizada.")
     }
 
     fun createShelf(name: String) {
@@ -328,7 +575,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun saveBookmark(
+    fun saveHighlightOrNote(
         book: BookEntity,
         chapterIndex: Int,
         chapterTitle: String,
@@ -336,7 +583,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         audioPositionMs: Long,
         quote: String,
         note: String,
-        colorTag: String
+        colorTag: String,
+        paragraphIndex: Int = -1,
+        startOffset: Int = -1,
+        endOffset: Int = -1,
+        entryType: String = "BOOKMARK"
     ) {
         viewModelScope.launch(Dispatchers.IO) {
             db.bookmarkDao().upsert(
@@ -348,21 +599,88 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     chapterTitle = chapterTitle,
                     sentenceIndex = sentenceIndex,
                     audioPositionMs = audioPositionMs,
-                    quote = quote,
+                    quote = quote.trim(),
                     note = note.trim(),
                     colorTag = colorTag,
                     progressPercent = book.progressPercent,
-                    createdAt = System.currentTimeMillis()
+                    createdAt = System.currentTimeMillis(),
+                    paragraphIndex = paragraphIndex,
+                    startOffset = startOffset,
+                    endOffset = endOffset,
+                    entryType = entryType
                 )
             )
             backupManager.autoBackupToFolderIfEnabled()
         }
-        showMessage("Marcador guardado.")
+        val msg = when (entryType) {
+            "WORD" -> "Palabra guardada en tu vocabulario."
+            "HIGHLIGHT" -> "Frase remarcada y guardada."
+            else -> "Marcador guardado."
+        }
+        showMessage(msg)
+    }
+
+    fun updateBookmarkNote(id: String, newNote: String, newColorTag: String) {
+        val existing = bookmarks.value.firstOrNull { it.id == id } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.bookmarkDao().upsert(
+                existing.copy(note = newNote.trim(), colorTag = newColorTag)
+            )
+            backupManager.autoBackupToFolderIfEnabled()
+        }
+        showMessage("Nota actualizada.")
     }
 
     fun deleteBookmark(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
             db.bookmarkDao().deleteById(id)
+        }
+    }
+
+    fun lookupWordInDictionary(rawWord: String) {
+        val cleaned = rawWord.trim()
+            .trim { !it.isLetterOrDigit() }
+            .replace(Regex("\\s+"), " ")
+        if (cleaned.isEmpty()) {
+            showMessage("Selecciona una palabra válida para buscar.")
+            return
+        }
+
+        // First try any installed offline/system dictionary supporting ACTION_PROCESS_TEXT
+        val processTextIntent = Intent(Intent.ACTION_PROCESS_TEXT).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_PROCESS_TEXT, cleaned)
+            putExtra(Intent.EXTRA_PROCESS_TEXT_READONLY, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val handlers = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                app.packageManager.queryIntentActivities(
+                    processTextIntent,
+                    PackageManager.ResolveInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                app.packageManager.queryIntentActivities(processTextIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        if (handlers.isNotEmpty()) {
+            val chooser = Intent.createChooser(processTextIntent, "Buscar «$cleaned» en diccionario")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching { app.startActivity(chooser) }.isSuccess
+            if (launched) return
+        }
+
+        // Fallback: open Real Academia Española (DLE) entry
+        val url = "https://dle.rae.es/${Uri.encode(cleaned.lowercase())}"
+        val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            app.startActivity(webIntent)
+        }.onFailure {
+            showMessage("No hay un diccionario ni navegador disponible en este dispositivo.")
         }
     }
 
@@ -380,7 +698,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 appendLine("*${book.author}*")
                 appendLine()
                 list.forEach { bm ->
-                    appendLine("## ${bm.chapterTitle} (${SentenceSegmenter.formatPercent(bm.progressPercent)})")
+                    val prefix = when (bm.entryType) {
+                        "WORD" -> "[Vocabulario] "
+                        "HIGHLIGHT" -> "[Remarcado] "
+                        else -> ""
+                    }
+                    appendLine("## ${prefix}${bm.chapterTitle} (${SentenceSegmenter.formatPercent(bm.progressPercent)})")
                     appendLine("> ${bm.quote}")
                     if (bm.note.isNotBlank()) appendLine("\n**Nota:** ${bm.note}")
                     appendLine()
@@ -485,27 +808,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshAllChaptersCache() {
         viewModelScope.launch(Dispatchers.IO) {
-            _allChaptersCache.value = db.chapterDao().getAll()
+            _allChaptersCache.value = db.chapterDao().getAllSummaries()
         }
     }
 
     fun runDeepTextSearch(query: String) {
+        deepSearchJob?.cancel()
         val q = query.trim().lowercase()
         if (q.length < 3) {
             _textSearchHits.value = emptyList()
             _isSearchingText.value = false
             return
         }
-        viewModelScope.launch {
+        deepSearchJob = viewModelScope.launch {
             _isSearchingText.value = true
             val hits = withContext(Dispatchers.IO) {
                 val bookMap = db.bookDao().getAll().associateBy { it.id }
-                val allCh = db.chapterDao().getAll()
+                val allCh = db.chapterDao().getAllSummaries()
                 val found = mutableListOf<TextSearchHit>()
                 for (ch in allCh) {
                     val book = bookMap[ch.bookId] ?: continue
-                    val paras = runCatching { json.decodeFromString<List<String>>(ch.paragraphsJson) }
-                        .getOrDefault(emptyList())
+                    val paras = ChapterTextStore.readChapterParagraphs(app, db, ch.bookId, ch.chapterIndex)
+                    if (paras.isEmpty()) continue
                     val spans = SentenceSegmenter.buildChapterSpans(paras)
                     for (span in spans) {
                         if (span.text.lowercase().contains(q)) {

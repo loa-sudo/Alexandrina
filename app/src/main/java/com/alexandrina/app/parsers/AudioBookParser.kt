@@ -90,13 +90,29 @@ object AudioBookParser {
             )
         }
 
+        val albumDesc = runCatching {
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(context, uri)
+                val album = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.trim().orEmpty()
+                val genre = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.trim().orEmpty()
+                listOfNotNull(
+                    album.takeIf { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }?.let { "Álbum: $it" },
+                    genre.takeIf { it.isNotEmpty() }?.let { "Género: $it" }
+                ).joinToString(" · ")
+            } finally {
+                runCatching { r.release() }
+            }
+        }.getOrDefault("")
+
         return ParsedBook(
             title = title,
             author = author,
             language = "es",
             coverPath = coverPath,
             audioDurationMs = durationMs,
-            chapters = chapters
+            chapters = chapters,
+            description = albumDesc
         )
     }
 }

@@ -1,7 +1,9 @@
 package com.alexandrina.app.ui.theme
 
+import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import com.alexandrina.app.R
 import com.alexandrina.app.data.db.CustomFontEntity
@@ -17,30 +19,36 @@ data class FontOption(
 object FontRegistry {
     const val DEFAULT_READER_FONT_ID = "literata"
 
+    @OptIn(ExperimentalTextApi::class)
+    private fun variableWeightFont(resId: Int, weight: FontWeight) = Font(
+        resId = resId,
+        weight = weight,
+        variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight))
+    )
+
     val LiterataFamily = FontFamily(
-        Font(R.font.literata, FontWeight.Normal),
-        Font(R.font.literata, FontWeight.Medium),
-        Font(R.font.literata, FontWeight.SemiBold),
-        Font(R.font.literata, FontWeight.Bold)
+        variableWeightFont(R.font.literata, FontWeight.Normal),
+        variableWeightFont(R.font.literata, FontWeight.Medium),
+        variableWeightFont(R.font.literata, FontWeight.SemiBold),
+        variableWeightFont(R.font.literata, FontWeight.Bold)
     )
 
     val LoraFamily = FontFamily(
-        Font(R.font.lora, FontWeight.Normal),
-        Font(R.font.lora, FontWeight.Medium),
-        Font(R.font.lora, FontWeight.SemiBold),
-        Font(R.font.lora, FontWeight.Bold)
+        variableWeightFont(R.font.lora, FontWeight.Normal),
+        variableWeightFont(R.font.lora, FontWeight.Medium),
+        variableWeightFont(R.font.lora, FontWeight.SemiBold),
+        variableWeightFont(R.font.lora, FontWeight.Bold)
     )
 
     val PlusJakartaFamily = FontFamily(
-        Font(R.font.plus_jakarta_sans, FontWeight.Normal),
-        Font(R.font.plus_jakarta_sans, FontWeight.Medium),
-        Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
-        Font(R.font.plus_jakarta_sans, FontWeight.Bold)
+        variableWeightFont(R.font.plus_jakarta_sans, FontWeight.Normal),
+        variableWeightFont(R.font.plus_jakarta_sans, FontWeight.Medium),
+        variableWeightFont(R.font.plus_jakarta_sans, FontWeight.SemiBold),
+        variableWeightFont(R.font.plus_jakarta_sans, FontWeight.Bold)
     )
 
     val AtkinsonFamily = FontFamily(
-        Font(R.font.atkinson_hyperlegible, FontWeight.Normal),
-        Font(R.font.atkinson_hyperlegible, FontWeight.Bold)
+        Font(R.font.atkinson_hyperlegible, FontWeight.Normal)
     )
 
     val builtInFonts: List<FontOption> = listOf(

@@ -1,5 +1,7 @@
 package com.alexandrina.app.parsers
 
+import android.content.Context
+import com.alexandrina.app.data.ChapterTextStore
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.ChapterEntity
 import kotlinx.serialization.encodeToString
@@ -8,7 +10,7 @@ import kotlinx.serialization.json.Json
 object SampleBookGenerator {
     private val json = Json { encodeDefaults = true }
 
-    fun createSample(): Pair<BookEntity, List<ChapterEntity>> {
+    fun createSample(context: Context? = null): Pair<BookEntity, List<ChapterEntity>> {
         val bookId = "alexandrina_sample_lighthouse"
         val rawChapters = listOf(
             "Capítulo 1 · La sala de los mapas" to listOf(
@@ -32,11 +34,14 @@ object SampleBookGenerator {
             val spans = SentenceSegmenter.buildChapterSpans(paras)
             val wc = paras.sumOf { SentenceSegmenter.countWords(it) }
             totalWords += wc
+            if (context != null) {
+                ChapterTextStore.writeChapterParagraphs(context, bookId, idx, paras)
+            }
             ChapterEntity(
                 bookId = bookId,
                 chapterIndex = idx,
                 title = title,
-                paragraphsJson = json.encodeToString(paras),
+                paragraphsJson = if (context != null) "" else json.encodeToString(paras),
                 wordCount = wc,
                 sentenceCount = spans.size.coerceAtLeast(1)
             )
@@ -54,6 +59,7 @@ object SampleBookGenerator {
             coverPath = null,
             coverSeed = 0,
             language = "es",
+            description = "En el extremo norte de la bahía se alza una biblioteca de puerta rojo vino donde cada historia puede leerse en silencio o escucharse con el sonido del mar. Una breve muestra para probar voces en español, remarcados libres, búsqueda por capítulos y diccionario.",
             totalChapters = chapters.size,
             totalWords = totalWords,
             isParsed = true,

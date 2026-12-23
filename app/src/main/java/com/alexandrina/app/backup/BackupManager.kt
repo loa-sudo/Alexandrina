@@ -83,7 +83,11 @@ data class BookmarkBackup(
     val note: String,
     val colorTag: String,
     val progressPercent: Float,
-    val createdAt: Long
+    val createdAt: Long,
+    val paragraphIndex: Int = -1,
+    val startOffset: Int = -1,
+    val endOffset: Int = -1,
+    val entryType: String = "BOOKMARK"
 )
 
 @Serializable
@@ -156,7 +160,7 @@ class BackupManager(
         val settings = prefsRepo.current()
         val books = db.bookDao().getAll()
         val booksById = books.associateBy { it.id }
-        val chaptersByBook = db.chapterDao().getAll().groupBy { it.bookId }
+        val chaptersByBook = db.chapterDao().getAllSummaries().groupBy { it.bookId }
 
         val bookBackups = books.map { b ->
             val chs = chaptersByBook[b.id].orEmpty().map {
@@ -191,7 +195,8 @@ class BackupManager(
             BookmarkBackup(
                 it.id, it.bookId, it.bookTitle, it.chapterIndex, it.chapterTitle,
                 it.sentenceIndex, it.audioPositionMs, it.quote, it.note,
-                it.colorTag, it.progressPercent, it.createdAt
+                it.colorTag, it.progressPercent, it.createdAt,
+                it.paragraphIndex, it.startOffset, it.endOffset, it.entryType
             )
         }
         val history = db.historyDao().getAll().map {
@@ -406,7 +411,8 @@ class BackupManager(
                     BookmarkEntity(
                         it.id, it.bookId, it.bookTitle, it.chapterIndex, it.chapterTitle,
                         it.sentenceIndex, it.audioPositionMs, it.quote, it.note,
-                        it.colorTag, it.progressPercent, it.createdAt
+                        it.colorTag, it.progressPercent, it.createdAt,
+                        it.paragraphIndex, it.startOffset, it.endOffset, it.entryType
                     )
                 }
             )

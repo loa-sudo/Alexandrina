@@ -91,8 +91,20 @@ class FolderScanner(
                         existing.copy(sourceUri = file.uri.toString(), isMissingFile = false)
                     )
                 }
+                if (existing.description.isBlank()) {
+                    val meta = BookImportEngine.extractLightMetadata(
+                        context = context,
+                        uri = file.uri,
+                        fileName = file.name,
+                        format = file.format,
+                        bookId = id
+                    )
+                    if (meta.description.isNotBlank()) {
+                        db.bookDao().updateDescription(existing.id, meta.description)
+                    }
+                }
             } else {
-                val (title, author, coverPath) = BookImportEngine.extractLightMetadata(
+                val meta = BookImportEngine.extractLightMetadata(
                     context = context,
                     uri = file.uri,
                     fileName = file.name,
@@ -105,11 +117,12 @@ class FolderScanner(
                     fileName = file.name,
                     relativePath = file.relativePath,
                     fileSize = file.size,
-                    title = title,
-                    author = author,
+                    title = meta.title,
+                    author = meta.author,
                     format = file.format,
-                    coverPath = coverPath,
-                    coverSeed = abs(title.hashCode()) % 6,
+                    coverPath = meta.coverPath,
+                    coverSeed = abs(meta.title.hashCode()) % 6,
+                    description = meta.description,
                     isParsed = false,
                     addedAt = System.currentTimeMillis(),
                     lastOpenedAt = 0L

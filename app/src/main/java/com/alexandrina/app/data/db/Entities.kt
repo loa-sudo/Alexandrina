@@ -30,7 +30,8 @@ data class BookEntity(
     val addedAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = 0L,
     val isMissingFile: Boolean = false,
-    val isSample: Boolean = false
+    val isSample: Boolean = false,
+    val description: String = ""
 )
 
 @Entity(
@@ -59,6 +60,37 @@ data class ChapterEntity(
     val audioStartMs: Long = 0L,
     val audioEndMs: Long = 0L
 )
+
+/**
+ * Lightweight projection omitting paragraphsJson so Room never hits CursorWindow limits
+ * or loads megabytes of book text during list/search/playback operations.
+ */
+data class ChapterSummaryRow(
+    val bookId: String,
+    val chapterIndex: Int,
+    val title: String,
+    val wordCount: Int,
+    val sentenceCount: Int,
+    val lastSentenceIndex: Int,
+    val progress: Float,
+    val completed: Boolean,
+    val audioStartMs: Long,
+    val audioEndMs: Long
+) {
+    fun toChapterEntity(): ChapterEntity = ChapterEntity(
+        bookId = bookId,
+        chapterIndex = chapterIndex,
+        title = title,
+        paragraphsJson = "",
+        wordCount = wordCount,
+        sentenceCount = sentenceCount,
+        lastSentenceIndex = lastSentenceIndex,
+        progress = progress,
+        completed = completed,
+        audioStartMs = audioStartMs,
+        audioEndMs = audioEndMs
+    )
+}
 
 @Entity(tableName = "shelves")
 data class ShelfEntity(
@@ -108,7 +140,11 @@ data class BookmarkEntity(
     val note: String = "",
     val colorTag: String = "WINE", // WINE, AMBER, FOREST, SLATE
     val progressPercent: Float = 0f,
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+    val paragraphIndex: Int = -1,
+    val startOffset: Int = -1,
+    val endOffset: Int = -1,
+    val entryType: String = "BOOKMARK" // BOOKMARK, HIGHLIGHT, WORD
 )
 
 @Entity(

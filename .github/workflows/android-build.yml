@@ -46,13 +46,15 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [[ "$TAG" == "main" ]]; then
-            TAG="v1.0.0"
+            VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts)
+            TAG="v${VER}"
           fi
           cp app/build/outputs/apk/release/app-release.apk "Alexandrina-${TAG}.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "Alexandrina-${TAG}.apk" --clobber
           else
             gh release create "$TAG" "Alexandrina-${TAG}.apk" \
+              --latest \
               --title "Alexandrina ${TAG}" \
-              --notes "APK compilado automáticamente desde GitHub Actions para Alexandrina (Android, Kotlin + Jetpack Compose). Descarga Alexandrina-${TAG}.apk para instalarlo en tu teléfono."
+              --notes "Versión ${TAG} de Alexandrina (Android nativo, 100% local): optimización profunda de memoria, estabilidad y batería (R8 + almacenamiento de capítulos fuera de SQLite), voces filtradas exclusivamente en español con entonación dinámica, nueva vista de detalle de libro con sinopsis y barra ondulada, selección libre de frases/palabras con diccionario, alineación centrada/negrita/itálica, búsqueda de capítulos en toda la biblioteca y corrección de toque en pausa."
           fi

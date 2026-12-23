@@ -37,6 +37,11 @@ object EpubBookParser {
                 ?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: "Autor desconocido"
             val language = opfDoc.selectFirst("metadata > dc|language, metadata > language, language")
                 ?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: "es"
+            val rawDescription = opfDoc.selectFirst("metadata > dc|description, metadata > description, description")
+                ?.text()?.trim().orEmpty()
+            val metaDescription = if (rawDescription.isNotBlank()) {
+                SentenceSegmenter.cleanText(Jsoup.parse(rawDescription).text())
+            } else ""
 
             data class ManifestItem(val href: String, val mediaType: String, val properties: String)
             val manifest = mutableMapOf<String, ManifestItem>()
@@ -125,12 +130,13 @@ object EpubBookParser {
                 author = author,
                 language = language,
                 coverPath = coverPath,
-                chapters = chapters
+                chapters = chapters,
+                description = metaDescription.ifBlank { SentenceSegmenter.buildFallbackSynopsis(chapters) }
             )
         }
     }
 
-    fun extractMetadataFast(epubFile: File, coverOutputDir: File, bookId: String): Triple<String, String, String?> {
+    fun extractMetadataFast(epubFile: File, coverOutputDir: File, bookId: String): LightBookMeta {
         return try {
             ZipFile(epubFile).use { zip ->
                 val containerEntry = zip.getEntry("META-INF/container.xml") ?: return fallbackMeta(epubFile)
@@ -148,6 +154,11 @@ object EpubBookParser {
                     ?: epubFile.nameWithoutExtension.replace(Regex("[_-]+"), " ").trim()
                 val author = opfDoc.selectFirst("metadata > dc|creator, metadata > creator, creator")
                     ?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: "Autor desconocido"
+                val rawDesc = opfDoc.selectFirst("metadata > dc|description, metadata > description, description")
+                    ?.text()?.trim().orEmpty()
+                val description = if (rawDesc.isNotBlank()) {
+                    SentenceSegmenter.cleanText(Jsoup.parse(rawDesc).text())
+                } else ""
 
                 val manifest = opfDoc.select("manifest > item").associateBy(
                     { it.attr("id") },
@@ -160,15 +171,15 @@ object EpubBookParser {
                             (it.first.contains("cover", true) || it.first.contains("portada", true))
                     }?.first
                 val coverPath = coverHref?.let { saveCoverFromZip(zip, it, coverOutputDir, bookId) }
-                Triple(title, author, coverPath)
+                LightBookMeta(title, author, coverPath, description)
             }
         } catch (_: Exception) {
             fallbackMeta(epubFile)
         }
     }
 
-    private fun fallbackMeta(file: File): Triple<String, String, String?> =
-        Triple(file.nameWithoutExtension.replace(Regex("[_-]+"), " ").trim(), "Autor desconocido", null)
+    private fun fallbackMeta(file: File): LightBookMeta =
+        LightBookMeta(file.nameWithoutExtension.replace(Regex("[_-]+"), " ").trim(), "Autor desconocido", null, "")
 
     private fun saveCoverFromZip(zip: ZipFile, href: String, outDir: File, bookId: String): String? {
         return try {
