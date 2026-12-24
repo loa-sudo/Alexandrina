@@ -7,12 +7,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -46,6 +49,7 @@ import com.alexandrina.app.data.prefs.AppPreferencesRepository
 import com.alexandrina.app.parsers.BookImportEngine
 import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.parsers.SentenceSpan
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,10 +57,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
@@ -66,6 +75,13 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         private const val NOTIFICATION_ID = 4041
         private const val IDLE_SHUTDOWN_MS = 3L * 60L * 1000L
         private const val MAX_COVER_PX = 256
+        private const val SYNTH_TIMEOUT_MS = 4_500L
+        private const val AUDIO_CHUNK_SAMPLES = 2048
+
+        private const val PKG_GOOGLE_TTS = "com.google.android.tts"
+        private const val PKG_SHERPA_TTS = "org.woheller69.ttsengine"
+        private const val PKG_RHVOICE = "com.github.olga_yakovleva.rhvoice.android"
+        private const val PKG_SAMSUNG_TTS = "com.samsung.SMT"
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -75,13 +91,28 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private lateinit var audioManager: AudioManager
     private lateinit var notificationManager: NotificationManager
     private lateinit var mediaSession: MediaSessionCompat
+    private lateinit var ttsSynthDir: File
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var activeEnginePkg: String = ""
     private var exoPlayer: ExoPlayer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
     private var resumeOnFocusGain = false
+
+    // Mastered AudioTrack + lookahead prefetch state
+    private val audioTrackLock = Any()
+    private var audioTrack: AudioTrack? = null
+    private var audioTrackSampleRate = 0
+    private var audioTrackChannels = 0
+    private val ttsSynthMutex = Mutex()
+    private val pendingSynths = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val synthSlotCounter = AtomicInteger(0)
+    private var prefetchedSentence: Pair<String, PcmAudioBuffer>? = null
+    private var speakJob: Job? = null
+    private var prefetchJob: Job? = null
+    private var previewJob: Job? = null
 
     private val utteranceToken = AtomicLong(0L)
     private var advanceJob: Job? = null
@@ -96,6 +127,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var currentSpans: List<SentenceSpan> = emptyList()
     private var currentChapterIdx = 0
     private var currentSentenceIdx = 0
+    @Volatile
     private var isPlaying = false
     private var pendingAutoPlayAfterTts = false
     private var pendingPreviewVoiceName: String? = null
@@ -144,21 +176,35 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         backupManager = BackupManager(applicationContext, db, prefsRepo)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        ttsSynthDir = File(cacheDir, "tts_buf").apply { mkdirs() }
 
         PlaybackStateHolder.update { it.copy(isServiceActive = true) }
 
         createNotificationChannel()
         initMediaSession()
         initWakeLock()
-        initTts()
 
         serviceScope.launch {
+            val initial = runCatching { prefsRepo.current() }.getOrDefault(AppPreferences())
+            currentPrefs = initial
+            initTts(initial.ttsEnginePackage)
+
             prefsRepo.preferencesFlow.collect { prefs ->
                 val prevVoice = currentPrefs.ttsVoiceName
+                val prevDialogue = currentPrefs.ttsDialogueVoiceName
+                val prevPreset = currentPrefs.voiceTimbrePreset
+                val prevMode = currentPrefs.prosodyMode
                 currentPrefs = prefs
                 if (prevVoice != prefs.ttsVoiceName) {
                     cachedVoiceName = null
                     cachedVoice = null
+                }
+                if (prevVoice != prefs.ttsVoiceName ||
+                    prevDialogue != prefs.ttsDialogueVoiceName ||
+                    prevPreset != prefs.voiceTimbrePreset ||
+                    prevMode != prefs.prosodyMode
+                ) {
+                    prefetchedSentence = null
                 }
                 exoPlayer?.playbackParameters = PlaybackParameters(prefs.speechRate, prefs.speechPitch)
             }
@@ -172,9 +218,94 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun initTts() {
+    private fun friendlyEngineLabel(pkg: String, rawLabel: String?): String {
+        return when (pkg) {
+            PKG_SHERPA_TTS -> "SherpaTTS (Piper Neural)"
+            PKG_GOOGLE_TTS -> "Servicios de voz de Google"
+            PKG_RHVOICE -> "RHVoice"
+            PKG_SAMSUNG_TTS -> "Samsung TTS"
+            else -> rawLabel?.takeIf { it.isNotBlank() } ?: pkg.substringAfterLast('.')
+        }
+    }
+
+    private fun discoverInstalledEngines(): List<TtsEngineOption> {
+        val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+        val resolveInfos = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.queryIntentServices(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.queryIntentServices(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val seen = linkedMapOf<String, TtsEngineOption>()
+        for (ri in resolveInfos) {
+            val pkg = ri.serviceInfo?.packageName ?: continue
+            val rawLbl = runCatching { ri.loadLabel(packageManager)?.toString() }.getOrNull()
+            val recommended = pkg == PKG_SHERPA_TTS || pkg == PKG_GOOGLE_TTS
+            seen[pkg] = TtsEngineOption(pkg, friendlyEngineLabel(pkg, rawLbl), recommended)
+        }
         runCatching {
-            tts = TextToSpeech(applicationContext, this)
+            tts?.engines?.forEach { info ->
+                if (!seen.containsKey(info.name)) {
+                    val recommended = info.name == PKG_SHERPA_TTS || info.name == PKG_GOOGLE_TTS
+                    seen[info.name] = TtsEngineOption(info.name, friendlyEngineLabel(info.name, info.label), recommended)
+                }
+            }
+        }
+        return seen.values.sortedWith(
+            compareByDescending<TtsEngineOption> { it.packageName == PKG_SHERPA_TTS }
+                .thenByDescending { it.packageName == PKG_GOOGLE_TTS }
+                .thenByDescending { it.isRecommended }
+                .thenBy { it.label }
+        )
+    }
+
+    private fun initTts(requestedEnginePkg: String) {
+        ttsReady = false
+        prefetchedSentence = null
+        cachedSpanishVoices = emptyList()
+        cachedVoiceName = null
+        cachedVoice = null
+        pendingSynths.values.forEach { it.complete(false) }
+        pendingSynths.clear()
+        runCatching { tts?.stop(); tts?.shutdown() }
+        tts = null
+
+        val engines = discoverInstalledEngines()
+        val chosenPkg = when {
+            requestedEnginePkg.isNotBlank() && engines.any { it.packageName == requestedEnginePkg } -> requestedEnginePkg
+            requestedEnginePkg.isNotBlank() -> requestedEnginePkg
+            else -> {
+                val defaultPkg = runCatching {
+                    val tmp = TextToSpeech(applicationContext) { }
+                    val d = tmp.defaultEngine.orEmpty()
+                    tmp.shutdown()
+                    d
+                }.getOrDefault("")
+                val lowerDefault = defaultPkg.lowercase(Locale.ROOT)
+                when {
+                    engines.any { it.packageName == PKG_SHERPA_TTS } &&
+                        (lowerDefault.contains("espeak") || lowerDefault.contains("pico")) -> PKG_SHERPA_TTS
+                    engines.any { it.packageName == PKG_GOOGLE_TTS } &&
+                        (lowerDefault.contains("espeak") || lowerDefault.contains("pico")) -> PKG_GOOGLE_TTS
+                    else -> defaultPkg
+                }
+            }
+        }
+
+        activeEnginePkg = chosenPkg
+        PlaybackStateHolder.update {
+            it.copy(availableEngines = engines, activeEnginePackage = chosenPkg)
+        }
+
+        runCatching {
+            tts = if (chosenPkg.isNotBlank()) {
+                TextToSpeech(applicationContext, this, chosenPkg)
+            } else {
+                TextToSpeech(applicationContext, this)
+            }
         }.onFailure {
             ttsReady = false
             PlaybackStateHolder.update {
@@ -186,31 +317,55 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             ttsReady = true
-            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
-
-                override fun onDone(utteranceId: String?) {
-                    val tokenStr = utteranceToken.get().toString()
-                    if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
-                        serviceScope.launch { handleSentenceFinished() }
-                    }
+            tts?.let { engine ->
+                val actualDefault = runCatching { engine.defaultEngine.orEmpty() }.getOrDefault("")
+                if (activeEnginePkg.isBlank() && actualDefault.isNotBlank()) {
+                    activeEnginePkg = actualDefault
                 }
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
 
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    val tokenStr = utteranceToken.get().toString()
-                    if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
-                        serviceScope.launch { handleSentenceFinished() }
+                    override fun onDone(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId.startsWith("synth:")) {
+                            pendingSynths.remove(utteranceId)?.complete(true)
+                            return
+                        }
+                        val tokenStr = utteranceToken.get().toString()
+                        if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
+                            serviceScope.launch { handleSentenceFinished(alreadyPausedInBuffer = false) }
+                        }
                     }
-                }
 
-                override fun onError(utteranceId: String?, errorCode: Int) {
-                    val tokenStr = utteranceToken.get().toString()
-                    if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
-                        serviceScope.launch { handleSentenceFinished() }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        if (utteranceId != null && utteranceId.startsWith("synth:")) {
+                            pendingSynths.remove(utteranceId)?.complete(false)
+                            return
+                        }
+                        val tokenStr = utteranceToken.get().toString()
+                        if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
+                            serviceScope.launch { handleSentenceFinished(alreadyPausedInBuffer = false) }
+                        }
                     }
-                }
-            })
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        if (utteranceId != null && utteranceId.startsWith("synth:")) {
+                            pendingSynths.remove(utteranceId)?.complete(false)
+                            return
+                        }
+                        val tokenStr = utteranceToken.get().toString()
+                        if (utteranceId != null && utteranceId.startsWith("$tokenStr:")) {
+                            serviceScope.launch { handleSentenceFinished(alreadyPausedInBuffer = false) }
+                        }
+                    }
+                })
+            }
+
+            val refreshedEngines = discoverInstalledEngines()
+            PlaybackStateHolder.update {
+                it.copy(availableEngines = refreshedEngines, activeEnginePackage = activeEnginePkg)
+            }
+
             refreshDeviceVoicesAsync {
                 pendingPreviewVoiceName?.let { pv ->
                     pendingPreviewVoiceName = null
@@ -224,7 +379,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         } else {
             ttsReady = false
             PlaybackStateHolder.update {
-                it.copy(statusMessage = "No se pudo inicializar el motor de voz del teléfono.")
+                it.copy(statusMessage = "No se pudo inicializar el motor de voz seleccionado.")
             }
         }
     }
@@ -249,6 +404,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             cachedSpanishVoices = spanishRaw
             cachedVoiceName = null
             cachedVoice = null
+            prefetchedSentence = null
             PlaybackStateHolder.update { it.copy(availableVoices = friendly) }
             onDone?.invoke()
         }
@@ -269,6 +425,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         cachedVoiceName = preferredName
         cachedVoice = chosen
         return chosen
+    }
+
+    private fun getDialogueVoiceOrFallback(narratorVoice: Voice?): Voice? {
+        val dlgName = currentPrefs.ttsDialogueVoiceName
+        if (!currentPrefs.dialogueVoiceStyle || dlgName.isBlank()) return narratorVoice
+        return cachedSpanishVoices.firstOrNull { it.name == dlgName } ?: narratorVoice
     }
 
     private fun initMediaSession() {
@@ -327,7 +489,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 val autoPlay = intent.getBooleanExtra(PlaybackCommandClient.EXTRA_AUTO_PLAY, false)
                 if (autoPlay) {
                     idleShutdownJob?.cancel()
-                    // Promote synchronously on the very first line to prevent ForegroundServiceDidNotStartInTimeException
                     promoteForeground()
                 }
                 serviceScope.launch {
@@ -387,14 +548,27 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     }
                 }
             }
+            PlaybackCommandClient.ACTION_SELECT_ENGINE -> {
+                val pkg = intent.getStringExtra(PlaybackCommandClient.EXTRA_ENGINE_PACKAGE).orEmpty()
+                val wasPlaying = isPlaying
+                stopTtsAudioJobs()
+                serviceScope.launch {
+                    prefsRepo.update { it.copy(ttsEnginePackage = pkg, ttsVoiceName = "", ttsDialogueVoiceName = "") }
+                    if (wasPlaying) pendingAutoPlayAfterTts = true
+                    initTts(pkg)
+                }
+            }
             PlaybackCommandClient.ACTION_APPLY_TTS_CONFIG -> {
                 cachedVoiceName = null
                 cachedVoice = null
+                prefetchedSentence = null
                 if (isPlaying && currentBook?.format != "AUDIO") {
                     speakCurrentSentence()
                 }
             }
             PlaybackCommandClient.ACTION_REFRESH_VOICES -> {
+                val refreshed = discoverInstalledEngines()
+                PlaybackStateHolder.update { it.copy(availableEngines = refreshed, activeEnginePackage = activeEnginePkg) }
                 if (ttsReady) refreshDeviceVoicesAsync()
             }
             PlaybackCommandClient.ACTION_STOP -> stopAndClear()
@@ -449,6 +623,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
         currentBook = book
         currentChapters = chapters
+        prefetchedSentence = null
         loadCoverBitmapAsync(book.coverPath)
 
         val targetCh = (chOverride ?: book.currentChapterIndex).coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
@@ -482,9 +657,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         cachedCoverBitmap = null
         if (coverPath.isNullOrBlank()) return
         serviceScope.launch {
-            val bmp = withContext(Dispatchers.IO) {
-                decodeSampledCover(coverPath)
-            }
+            val bmp = withContext(Dispatchers.IO) { decodeSampledCover(coverPath) }
             if (cachedCoverPath == coverPath) {
                 cachedCoverBitmap = bmp
                 updateNotificationAndSession(forceNotification = true)
@@ -607,6 +780,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         currentSpans = withContext(Dispatchers.Default) {
             SentenceSegmenter.buildChapterSpans(paragraphs)
         }
+        prefetchedSentence = null
+    }
+
+    private fun sentenceCacheKey(bookId: String, chIdx: Int, sentIdx: Int): String {
+        val p = currentPrefs
+        return "$bookId:$chIdx:$sentIdx:${p.ttsVoiceName}:${p.ttsDialogueVoiceName}:${p.speechRate}:${p.speechPitch}:${p.prosodyMode}:${p.voiceTimbrePreset}:${p.paragraphPauseMs}:${p.dialogueVoiceStyle}:$activeEnginePkg"
     }
 
     private fun resumePlayback() {
@@ -636,59 +815,292 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         updateNotificationAndSession(forceNotification = true)
     }
 
+    private fun stopTtsAudioJobs() {
+        utteranceToken.incrementAndGet()
+        advanceJob?.cancel()
+        speakJob?.cancel()
+        prefetchJob?.cancel()
+        previewJob?.cancel()
+        pendingSynths.values.forEach { it.complete(false) }
+        pendingSynths.clear()
+        runCatching { tts?.stop() }
+        synchronized(audioTrackLock) {
+            runCatching { audioTrack?.pause() }
+            runCatching { audioTrack?.flush() }
+        }
+    }
+
     private fun speakCurrentSentence() {
-        val engine = tts ?: return
         val book = currentBook ?: return
         if (currentSpans.isEmpty()) return
 
         currentSentenceIdx = currentSentenceIdx.coerceIn(0, currentSpans.lastIndex)
-        val span = currentSpans[currentSentenceIdx]
-        val nextSpan = currentSpans.getOrNull(currentSentenceIdx + 1)
-        val sameParagraphNext = nextSpan == null || nextSpan.paragraphIndex == span.paragraphIndex
-
-        val plan = SpeechProsodyEngine.computeProsody(
-            rawText = span.text,
-            isChapterOpening = currentSentenceIdx == 0,
-            sameParagraphNext = sameParagraphNext,
-            baseRate = currentPrefs.speechRate,
-            basePitch = currentPrefs.speechPitch,
-            baseParagraphPauseMs = currentPrefs.paragraphPauseMs,
-            mode = currentPrefs.prosodyMode
-        )
-        lastPlannedPauseMs = plan.postPauseMs
-
-        val token = utteranceToken.incrementAndGet()
-        val uttId = "$token:${currentChapterIdx}:${currentSentenceIdx}"
-
-        val voice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
-        if (voice != null) {
-            runCatching { engine.voice = voice }
-        } else {
-            runCatching { engine.language = Locale("es", "ES") }
-        }
-        engine.setSpeechRate(plan.rate)
-        engine.setPitch(plan.pitch)
-        val textToSpeak = plan.spokenText.ifBlank { span.text }
-        engine.speak(textToSpeak, TextToSpeech.QUEUE_FLUSH, null, uttId)
+        stopTtsAudioJobs()
+        val token = utteranceToken.get()
 
         if (currentSentenceIdx % 5 == 0 || currentSentenceIdx == 0 || currentSentenceIdx == currentSpans.lastIndex) {
             serviceScope.launch { persistProgress() }
         }
         emitState(isLoading = false)
         updateNotificationAndSession(forceNotification = false)
+
+        if (currentPrefs.voiceTimbrePreset.equals("DIRECT", ignoreCase = true) || !ttsReady) {
+            speakCurrentSentenceDirect(token)
+            return
+        }
+
+        val targetCh = currentChapterIdx
+        val targetSent = currentSentenceIdx
+        val key = sentenceCacheKey(book.id, targetCh, targetSent)
+
+        speakJob = serviceScope.launch {
+            val cached = prefetchedSentence?.takeIf { it.first == key }?.second
+            val buffer = cached ?: synthesizeSentenceMastered(
+                sentenceIdx = targetSent,
+                tokenSnapshot = token
+            )
+            if (token != utteranceToken.get() || !isPlaying) return@launch
+
+            if (buffer == null) {
+                // Seamless direct fallback so playback never stalls on any device engine
+                speakCurrentSentenceDirect(token)
+                return@launch
+            }
+
+            // Prefetch sentence N+1 in the background while AudioTrack plays sentence N
+            val nextIdx = targetSent + 1
+            if (nextIdx < currentSpans.size) {
+                val nextKey = sentenceCacheKey(book.id, targetCh, nextIdx)
+                if (prefetchedSentence?.first != nextKey) {
+                    prefetchJob?.cancel()
+                    prefetchJob = serviceScope.launch(Dispatchers.IO) {
+                        val pre = synthesizeSentenceMastered(
+                            sentenceIdx = nextIdx,
+                            tokenSnapshot = token,
+                            isPrefetch = true
+                        )
+                        if (pre != null && token == utteranceToken.get()) {
+                            prefetchedSentence = nextKey to pre
+                        }
+                    }
+                }
+            }
+
+            val completed = withContext(Dispatchers.IO) {
+                playPcmBufferInterruptible(buffer, token)
+            }
+            if (completed && token == utteranceToken.get() && isPlaying) {
+                handleSentenceFinished(alreadyPausedInBuffer = true)
+            }
+        }
     }
 
-    private suspend fun handleSentenceFinished() {
+    private fun speakCurrentSentenceDirect(token: Long) {
+        val engine = tts ?: return
+        if (currentSpans.isEmpty()) return
+        val span = currentSpans[currentSentenceIdx.coerceIn(0, currentSpans.lastIndex)]
+        val prevSpan = currentSpans.getOrNull(currentSentenceIdx - 1)
+        val nextSpan = currentSpans.getOrNull(currentSentenceIdx + 1)
+        val plan = SpeechProsodyEngine.computeSentencePlan(
+            rawText = span.text,
+            sentenceIndex = currentSentenceIdx,
+            isChapterOpening = currentSentenceIdx == 0,
+            isParagraphStart = prevSpan == null || prevSpan.paragraphIndex != span.paragraphIndex,
+            sameParagraphNext = nextSpan == null || nextSpan.paragraphIndex == span.paragraphIndex,
+            baseRate = currentPrefs.speechRate,
+            basePitch = currentPrefs.speechPitch,
+            baseParagraphPauseMs = currentPrefs.paragraphPauseMs,
+            mode = currentPrefs.prosodyMode,
+            dialogueVoiceStyle = currentPrefs.dialogueVoiceStyle
+        )
+        val firstClause = plan.clauses.firstOrNull()
+        lastPlannedPauseMs = plan.totalPostPauseMs
+        val uttId = "$token:${currentChapterIdx}:${currentSentenceIdx}"
+
+        val voice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
+        if (voice != null) runCatching { engine.voice = voice }
+        else runCatching { engine.language = Locale("es", "ES") }
+
+        engine.setSpeechRate(firstClause?.rate ?: currentPrefs.speechRate)
+        engine.setPitch(firstClause?.pitch ?: currentPrefs.speechPitch)
+        val spoken = plan.clauses.joinToString(" ") { it.spokenText }.ifBlank { span.text }
+        engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, uttId)
+    }
+
+    private suspend fun synthesizeSentenceMastered(
+        sentenceIdx: Int,
+        tokenSnapshot: Long,
+        isPrefetch: Boolean = false
+    ): PcmAudioBuffer? {
+        val engine = tts ?: return null
+        if (!ttsReady) return null
+        val span = currentSpans.getOrNull(sentenceIdx) ?: return null
+        val prevSpan = currentSpans.getOrNull(sentenceIdx - 1)
+        val nextSpan = currentSpans.getOrNull(sentenceIdx + 1)
+
+        val plan = SpeechProsodyEngine.computeSentencePlan(
+            rawText = span.text,
+            sentenceIndex = sentenceIdx,
+            isChapterOpening = sentenceIdx == 0,
+            isParagraphStart = prevSpan == null || prevSpan.paragraphIndex != span.paragraphIndex,
+            sameParagraphNext = nextSpan == null || nextSpan.paragraphIndex == span.paragraphIndex,
+            baseRate = currentPrefs.speechRate,
+            basePitch = currentPrefs.speechPitch,
+            baseParagraphPauseMs = currentPrefs.paragraphPauseMs,
+            mode = currentPrefs.prosodyMode,
+            dialogueVoiceStyle = currentPrefs.dialogueVoiceStyle
+        )
+        lastPlannedPauseMs = plan.totalPostPauseMs
+
+        val narratorVoice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
+        val dialogueVoice = getDialogueVoiceOrFallback(narratorVoice)
+        val masteredParts = mutableListOf<PcmAudioBuffer>()
+
+        return ttsSynthMutex.withLock {
+            for (clause in plan.clauses) {
+                if (!isPrefetch && tokenSnapshot != utteranceToken.get()) return@withLock null
+                val chosenVoice = if (clause.isDialogue) dialogueVoice else narratorVoice
+                val buf = synthesizeSingleClauseLocked(
+                    engine = engine,
+                    text = clause.spokenText,
+                    voice = chosenVoice,
+                    rate = clause.rate,
+                    pitch = clause.pitch,
+                    preset = currentPrefs.voiceTimbrePreset,
+                    postSilenceMs = clause.postPauseMs
+                ) ?: return@withLock null
+                masteredParts.add(buf)
+            }
+            withContext(Dispatchers.Default) {
+                TtsAudioMaster.concatBuffers(masteredParts)
+            }
+        }
+    }
+
+    private suspend fun synthesizeSingleClauseLocked(
+        engine: TextToSpeech,
+        text: String,
+        voice: Voice?,
+        rate: Float,
+        pitch: Float,
+        preset: String,
+        postSilenceMs: Long
+    ): PcmAudioBuffer? {
+        if (text.isBlank()) return null
+        val slot = (synthSlotCounter.incrementAndGet() and 3)
+        val file = File(ttsSynthDir, "clause_$slot.wav")
+        if (file.exists()) file.delete()
+        val synthId = "synth:${System.nanoTime()}"
+        val deferred = CompletableDeferred<Boolean>()
+        pendingSynths[synthId] = deferred
+
+        val started = runCatching {
+            if (voice != null) engine.voice = voice else engine.language = Locale("es", "ES")
+            engine.setSpeechRate(rate)
+            engine.setPitch(pitch)
+            engine.synthesizeToFile(text, null, file, synthId) == TextToSpeech.SUCCESS
+        }.getOrDefault(false)
+
+        if (!started) {
+            pendingSynths.remove(synthId)
+            return null
+        }
+
+        val ok = withTimeoutOrNull(SYNTH_TIMEOUT_MS) { deferred.await() } == true
+        pendingSynths.remove(synthId)
+        if (!ok || !file.exists() || file.length() < 44L) {
+            runCatching { file.delete() }
+            return null
+        }
+
+        return withContext(Dispatchers.Default) {
+            val decoded = TtsAudioMaster.decodeWavFile(file)
+            runCatching { file.delete() }
+            decoded?.let { TtsAudioMaster.masterClause(it, preset, postSilenceMs) }
+        }
+    }
+
+    private fun ensureAudioTrack(sampleRate: Int, channels: Int): AudioTrack? {
+        synchronized(audioTrackLock) {
+            val existing = audioTrack
+            if (existing != null &&
+                existing.state == AudioTrack.STATE_INITIALIZED &&
+                audioTrackSampleRate == sampleRate &&
+                audioTrackChannels == channels
+            ) {
+                return existing
+            }
+            runCatching { existing?.release() }
+            audioTrack = null
+
+            val chMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                .coerceAtLeast(AUDIO_CHUNK_SAMPLES * 2 * channels)
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setChannelMask(chMask)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build()
+            return runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(attrs)
+                    .setAudioFormat(fmt)
+                    .setBufferSizeInBytes(maxOf(minBuf, AUDIO_CHUNK_SAMPLES * 4 * channels))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build().also {
+                        audioTrack = it
+                        audioTrackSampleRate = sampleRate
+                        audioTrackChannels = channels
+                    }
+            }.getOrNull()
+        }
+    }
+
+    private fun playPcmBufferInterruptible(buffer: PcmAudioBuffer, tokenSnapshot: Long): Boolean {
+        val track = ensureAudioTrack(buffer.sampleRate, buffer.channels) ?: return false
+        runCatching {
+            synchronized(audioTrackLock) {
+                if (tokenSnapshot != utteranceToken.get()) return false
+                track.flush()
+                track.play()
+            }
+        }.onFailure { return false }
+
+        val samples = buffer.samples
+        var offset = 0
+        while (offset < samples.size) {
+            if (tokenSnapshot != utteranceToken.get()) {
+                return false
+            }
+            val count = minOf(AUDIO_CHUNK_SAMPLES, samples.size - offset)
+            val written = runCatching {
+                track.write(samples, offset, count, AudioTrack.WRITE_BLOCKING)
+            }.getOrDefault(-1)
+            if (written <= 0) return false
+            offset += written
+        }
+        return tokenSnapshot == utteranceToken.get()
+    }
+
+    private suspend fun handleSentenceFinished(alreadyPausedInBuffer: Boolean) {
         if (!isPlaying || currentBook?.format == "AUDIO") return
         val nextIdx = currentSentenceIdx + 1
 
         if (nextIdx < currentSpans.size) {
-            val pauseMs = lastPlannedPauseMs.coerceIn(20L, 1800L)
             currentSentenceIdx = nextIdx
-            advanceJob?.cancel()
-            advanceJob = serviceScope.launch {
-                if (pauseMs > 0) delay(pauseMs)
-                if (isPlaying) speakCurrentSentence()
+            if (alreadyPausedInBuffer) {
+                speakCurrentSentence()
+            } else {
+                val pauseMs = lastPlannedPauseMs.coerceIn(20L, 1800L)
+                advanceJob?.cancel()
+                advanceJob = serviceScope.launch {
+                    if (pauseMs > 0) delay(pauseMs)
+                    if (isPlaying) speakCurrentSentence()
+                }
             }
         } else {
             // Chapter completed
@@ -724,12 +1136,10 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun pausePlayback(recordHistory: Boolean, detachOnly: Boolean = false) {
-        utteranceToken.incrementAndGet()
-        advanceJob?.cancel()
-        audioTickerJob?.cancel()
-        runCatching { tts?.stop() }
-        exoPlayer?.pause()
         isPlaying = false
+        stopTtsAudioJobs()
+        audioTickerJob?.cancel()
+        exoPlayer?.pause()
         releaseWakeLock()
         abandonFocus()
         serviceScope.launch {
@@ -757,13 +1167,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun stopAndClear() {
         idleShutdownJob?.cancel()
-        utteranceToken.incrementAndGet()
-        advanceJob?.cancel()
+        isPlaying = false
+        stopTtsAudioJobs()
         audioTickerJob?.cancel()
         sleepTickerJob?.cancel()
-        runCatching { tts?.stop() }
         exoPlayer?.pause()
-        isPlaying = false
         releaseWakeLock()
         abandonFocus()
         serviceScope.launch {
@@ -772,7 +1180,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             maybeAutoBackup()
         }
         PlaybackStateHolder.update {
-            PlaybackUiState(availableVoices = it.availableVoices, isServiceActive = false)
+            PlaybackUiState(
+                availableVoices = it.availableVoices,
+                availableEngines = it.availableEngines,
+                activeEnginePackage = activeEnginePkg,
+                isServiceActive = false
+            )
         }
         currentBook = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -932,14 +1345,62 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private fun previewVoice(voiceName: String) {
         if (!ttsReady) return
         val engine = tts ?: return
-        val v = getCachedSpanishVoice(voiceName)
-        if (v != null) {
-            runCatching { engine.voice = v }
+        val sampleText = "—No hace falta correr —dijo Elena con calma—. ¿Qué te parece cómo suena esta voz en Alexandrina?"
+        val voice = getCachedSpanishVoice(voiceName)
+
+        if (!currentPrefs.voiceTimbrePreset.equals("DIRECT", ignoreCase = true) && !isPlaying) {
+            previewJob?.cancel()
+            val token = utteranceToken.incrementAndGet()
+            previewJob = serviceScope.launch {
+                val plan = SpeechProsodyEngine.computeSentencePlan(
+                    rawText = sampleText,
+                    sentenceIndex = 0,
+                    isChapterOpening = false,
+                    isParagraphStart = true,
+                    sameParagraphNext = false,
+                    baseRate = currentPrefs.speechRate,
+                    basePitch = currentPrefs.speechPitch,
+                    baseParagraphPauseMs = 200,
+                    mode = currentPrefs.prosodyMode,
+                    dialogueVoiceStyle = currentPrefs.dialogueVoiceStyle
+                )
+                val dlgVoice = getDialogueVoiceOrFallback(voice)
+                val parts = mutableListOf<PcmAudioBuffer>()
+                val merged = ttsSynthMutex.withLock {
+                    for (cl in plan.clauses) {
+                        if (token != utteranceToken.get()) return@withLock null
+                        val v = if (cl.isDialogue) dlgVoice else voice
+                        val buf = synthesizeSingleClauseLocked(
+                            engine = engine,
+                            text = cl.spokenText,
+                            voice = v,
+                            rate = cl.rate,
+                            pitch = cl.pitch,
+                            preset = currentPrefs.voiceTimbrePreset,
+                            postSilenceMs = cl.postPauseMs
+                        ) ?: return@withLock null
+                        parts.add(buf)
+                    }
+                    withContext(Dispatchers.Default) { TtsAudioMaster.concatBuffers(parts) }
+                }
+                if (merged != null && token == utteranceToken.get()) {
+                    withContext(Dispatchers.IO) { playPcmBufferInterruptible(merged, token) }
+                } else if (token == utteranceToken.get()) {
+                    previewVoiceDirect(engine, voice, sampleText)
+                }
+                if (!isPlaying) scheduleIdleShutdown()
+            }
         } else {
-            runCatching { engine.language = Locale("es", "ES") }
+            previewVoiceDirect(engine, voice, sampleText)
+            if (!isPlaying) scheduleIdleShutdown()
         }
+    }
+
+    private fun previewVoiceDirect(engine: TextToSpeech, voice: Voice?, rawText: String) {
+        if (voice != null) runCatching { engine.voice = voice }
+        else runCatching { engine.language = Locale("es", "ES") }
         val sample = SpeechProsodyEngine.computeProsody(
-            rawText = "Hola. ¿Qué te parece esta voz para escuchar tus libros en Alexandrina? ¡Suena muy natural!",
+            rawText = rawText,
             isChapterOpening = false,
             sameParagraphNext = true,
             baseRate = currentPrefs.speechRate,
@@ -955,7 +1416,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             null,
             "preview_${System.currentTimeMillis()}"
         )
-        if (!isPlaying) scheduleIdleShutdown()
     }
 
     private suspend fun persistProgress(completedChapter: Boolean = false, extraSec: Long = 0L) {
@@ -1233,13 +1693,18 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
-        utteranceToken.incrementAndGet()
-        advanceJob?.cancel()
+        isPlaying = false
+        stopTtsAudioJobs()
         audioTickerJob?.cancel()
         sleepTickerJob?.cancel()
         idleShutdownJob?.cancel()
         PlaybackStateHolder.update { it.copy(isServiceActive = false, isPlaying = false) }
         runCatching { tts?.stop(); tts?.shutdown() }
+        synchronized(audioTrackLock) {
+            runCatching { audioTrack?.release() }
+            audioTrack = null
+        }
+        runCatching { ttsSynthDir.deleteRecursively() }
         exoPlayer?.release()
         mediaSession.release()
         releaseWakeLock()

@@ -154,6 +154,7 @@ fun BookExperienceScreen(
     onSetSleepTimer: (String, Int) -> Unit,
     onPreviewVoice: (String) -> Unit,
     onRefreshVoices: () -> Unit,
+    onSelectTtsEngine: (String) -> Unit,
     onUpdatePrefs: (syncTts: Boolean, (AppPreferences) -> AppPreferences) -> Unit,
     onImportCustomFont: () -> Unit,
     onSaveHighlightOrNote: (
@@ -987,15 +988,48 @@ fun BookExperienceScreen(
         }
     }
 
-    // === Voice & Prosody Sheet (Spanish ONLY) ===
+    // === Voice & Prosody Studio Sheet (Spanish ONLY + Acoustic Comfort + Multi-Engine) ===
     if (showVoiceSheet) {
         var draftRate by remember(prefs.speechRate) { mutableFloatStateOf(prefs.speechRate) }
         var draftPitch by remember(prefs.speechPitch) { mutableFloatStateOf(prefs.speechPitch) }
+        var showPiperDialog by remember { mutableStateOf(false) }
 
         ModalBottomSheet(onDismissRequest = { showVoiceSheet = false }, containerColor = palette.surface) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)) {
-                Text("Voz en español y narración", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
+            ) {
+                Text("Estudio de voz (Español)", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Ajusta la calidez, pausas y entonación para escuchar cómodo durante horas.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
+                )
+                Spacer(Modifier.height(12.dp))
+
+                Text("Timbre / Confort auditivo", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(
+                        listOf(
+                            "WARM" to "Cálido Editorial",
+                            "NIGHT" to "Noche Suave",
+                            "CLEAR" to "Claro",
+                            "DIRECT" to "Directo"
+                        )
+                    ) { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.voiceTimbrePreset == id,
+                            onClick = { onUpdatePrefs(true) { it.copy(voiceTimbrePreset = id) } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
+
                 Text("Estilo de narración", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1012,6 +1046,66 @@ fun BookExperienceScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+
+                // Dialogue differentiation toggle + optional secondary Spanish voice
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Diferenciar diálogos del narrador",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textPrimary,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                    )
+                    Switch(
+                        checked = prefs.dialogueVoiceStyle,
+                        onCheckedChange = { c -> onUpdatePrefs(true) { it.copy(dialogueVoiceStyle = c) } }
+                    )
+                }
+
+                val voices = playback.availableVoices
+                if (prefs.dialogueVoiceStyle && voices.size >= 2) {
+                    Text("Voz para diálogos:", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = prefs.ttsDialogueVoiceName.isBlank(),
+                                onClick = { onUpdatePrefs(true) { it.copy(ttsDialogueVoiceName = "") } },
+                                label = { Text("Matiz automático") }
+                            )
+                        }
+                        items(voices, key = { "dlg_${it.name}" }) { v ->
+                            FilterChip(
+                                selected = prefs.ttsDialogueVoiceName == v.name,
+                                onClick = { onUpdatePrefs(true) { it.copy(ttsDialogueVoiceName = v.name) } },
+                                label = { Text(v.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                // Multi-engine selector if more than one TTS engine is installed
+                if (playback.availableEngines.size > 1) {
+                    Text("Motor TTS del teléfono", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(playback.availableEngines, key = { it.packageName }) { eng ->
+                            val selected = playback.activeEnginePackage == eng.packageName ||
+                                (prefs.ttsEnginePackage == eng.packageName)
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectTtsEngine(eng.packageName) },
+                                label = { Text(eng.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+
                 Text("Velocidad: ${String.format("%.2f", draftRate)}×", style = MaterialTheme.typography.labelLarge)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(listOf(0.85f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f)) { s ->
@@ -1039,7 +1133,6 @@ fun BookExperienceScreen(
                     valueRange = 0.7f..1.3f
                 )
 
-                val voices = playback.availableVoices
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -1062,23 +1155,15 @@ fun BookExperienceScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            "No se detectaron voces en español descargadas en este teléfono.",
+                            "No se detectaron voces en español descargadas en este motor.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.textSecondary,
                             textAlign = TextAlign.Center
                         )
-                        Spacer(Modifier.height(8.dp))
-                        OutlinedButton(onClick = {
-                            runCatching {
-                                context.startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
-                            }
-                        }) {
-                            Text("Instalar voces en español")
-                        }
                     }
                 } else {
-                    LazyColumn(modifier = Modifier.height(170.dp)) {
-                        items(voices, key = { it.name }) { v ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        voices.forEach { v ->
                             val selected = prefs.ttsVoiceName == v.name || (prefs.ttsVoiceName.isBlank() && v == voices.first())
                             Row(
                                 modifier = Modifier
@@ -1093,15 +1178,92 @@ fun BookExperienceScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(v.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        v.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                     Text(v.label, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                                 }
                             }
                         }
                     }
                 }
+
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = palette.background,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, palette.outline, RoundedCornerShape(12.dp))
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "Recursos para voces aún más naturales",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.textPrimary
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(
+                                onClick = {
+                                    val ok = runCatching {
+                                        context.startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                                    }.isSuccess
+                                    if (!ok) {
+                                        runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text("Instalar voces HD", fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { showPiperDialog = true },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                            ) {
+                                Text("Piper offline", fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(18.dp))
             }
+        }
+
+        if (showPiperDialog) {
+            AlertDialog(
+                onDismissRequest = { showPiperDialog = false },
+                title = { Text("Voces neuronales offline (SherpaTTS)") },
+                text = {
+                    Text(
+                        "Si deseas una voz gratuita, muy cómoda y 100% sin conexión (sin depender de Google), puedes instalar SherpaTTS desde F-Droid y descargar un modelo en español de Piper (por ejemplo es_MX-claude-high o es_ES-sharvard-medium).\n\nLuego vuelve aquí o a Ajustes de texto a voz del teléfono y selecciona SherpaTTS."
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showPiperDialog = false
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Intent.ACTION_VIEW,
+                                    android.net.Uri.parse("https://f-droid.org/packages/org.woheller69.ttsengine/")
+                                )
+                            )
+                        }
+                    }) { Text("Abrir F-Droid") }
+                },
+                dismissButton = {
+                    TextButton(onClick = {
+                        showPiperDialog = false
+                        runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                    }) { Text("Ajustes TTS") }
+                }
+            )
         }
     }
 

@@ -231,6 +231,7 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         onSetSleepTimer = { mode, mins -> PlaybackCommandClient.setSleepTimer(activity, mode, mins) },
                         onPreviewVoice = { voiceName -> PlaybackCommandClient.previewVoice(activity, voiceName) },
                         onRefreshVoices = { PlaybackCommandClient.refreshVoices(activity) },
+                        onSelectTtsEngine = { pkg -> PlaybackCommandClient.selectTtsEngine(activity, pkg) },
                         onUpdatePrefs = { syncTts, transform -> viewModel.updatePreferences(syncTts, transform) },
                         onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
                         onSaveHighlightOrNote = { chIdx, chTitle, sIdx, posMs, quote, note, color, pIdx, start, end, type ->
@@ -390,12 +391,15 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                             prefs = prefs,
                             customFonts = customFonts,
                             voices = playback.availableVoices,
+                            engines = playback.availableEngines,
+                            activeEnginePackage = playback.activeEnginePackage,
                             onUpdatePrefs = { syncTts, transform -> viewModel.updatePreferences(syncTts, transform) },
                             onPickFolder = { folderPicker.launch(null) },
                             onRescanFolder = { viewModel.rescanCurrentFolder() },
                             onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
                             onDeleteCustomFont = { viewModel.deleteCustomFont(it) },
                             onPreviewVoice = { PlaybackCommandClient.previewVoice(activity, it) },
+                            onSelectTtsEngine = { pkg -> PlaybackCommandClient.selectTtsEngine(activity, pkg) },
                             onExportBackupZip = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) },
                             onShareBackupZip = { viewModel.shareBackupZip() },
                             onRestoreBackup = { backupRestorePicker.launch(arrayOf("application/zip", "application/json", "*/*")) }

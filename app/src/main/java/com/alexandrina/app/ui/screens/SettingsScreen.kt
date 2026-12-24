@@ -42,13 +42,19 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import android.content.Intent
+import android.net.Uri
+import android.speech.tts.TextToSpeech
+import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontSynthesis
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import com.alexandrina.app.data.db.CustomFontEntity
 import com.alexandrina.app.data.prefs.AppPreferences
 import com.alexandrina.app.service.DeviceVoiceInfo
+import com.alexandrina.app.service.TtsEngineOption
 import com.alexandrina.app.ui.theme.AlexandrinaPalettes
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
@@ -68,16 +75,21 @@ fun SettingsScreen(
     prefs: AppPreferences,
     customFonts: List<CustomFontEntity>,
     voices: List<DeviceVoiceInfo>,
+    engines: List<TtsEngineOption>,
+    activeEnginePackage: String,
     onUpdatePrefs: (syncTts: Boolean, (AppPreferences) -> AppPreferences) -> Unit,
     onPickFolder: () -> Unit,
     onRescanFolder: () -> Unit,
     onImportCustomFont: () -> Unit,
     onDeleteCustomFont: (CustomFontEntity) -> Unit,
     onPreviewVoice: (String) -> Unit,
+    onSelectTtsEngine: (String) -> Unit,
     onExportBackupZip: () -> Unit,
     onShareBackupZip: () -> Unit,
     onRestoreBackup: () -> Unit
 ) {
+    val context = LocalContext.current
+    var showPiperInfo by remember { mutableStateOf(false) }
     val palette = LocalAlexandrinaPalette.current
     val activeFont = remember(prefs.readerFontId, customFonts) {
         FontRegistry.resolve(prefs.readerFontId, customFonts)
@@ -309,8 +321,27 @@ fun SettingsScreen(
 
             SettingsCard(
                 "Voz en español y narración",
-                "Solo se muestran voces en español instaladas en tu teléfono. La entonación dinámica reduce la monotonía y cuida la batería."
+                "Procesado acústico local (calidez y suavizado de sibilancia), pausas de respiración, diálogos diferenciados y soporte para motores neuronales."
             ) {
+                Text("Timbre / Confort auditivo", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(4.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(
+                        listOf(
+                            "WARM" to "Cálido Editorial",
+                            "NIGHT" to "Noche Suave",
+                            "CLEAR" to "Claro",
+                            "DIRECT" to "Directo"
+                        )
+                    ) { (id, lbl) ->
+                        FilterChip(
+                            selected = prefs.voiceTimbrePreset == id,
+                            onClick = { onUpdatePrefs(true) { it.copy(voiceTimbrePreset = id) } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Text("Estilo de narración", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
                 Spacer(Modifier.height(4.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -324,6 +355,26 @@ fun SettingsScreen(
                             onClick = { onUpdatePrefs(true) { it.copy(prosodyMode = id) } },
                             label = { Text(lbl) }
                         )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                ToggleRow("Diferenciar diálogos del narrador", prefs.dialogueVoiceStyle) { c ->
+                    onUpdatePrefs(true) { it.copy(dialogueVoiceStyle = c) }
+                }
+                if (engines.size > 1) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Motor de voz instalado", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                    Spacer(Modifier.height(4.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(engines, key = { it.packageName }) { eng ->
+                            val selected = activeEnginePackage == eng.packageName ||
+                                prefs.ttsEnginePackage == eng.packageName
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectTtsEngine(eng.packageName) },
+                                label = { Text(eng.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))
@@ -351,7 +402,7 @@ fun SettingsScreen(
                 ToggleRow("Avanzar al siguiente capítulo automáticamente", prefs.autoAdvanceChapter) { c ->
                     onUpdatePrefs(false) { it.copy(autoAdvanceChapter = c) }
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -366,6 +417,30 @@ fun SettingsScreen(
                         Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Probar voz")
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            val ok = runCatching {
+                                context.startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
+                            }.isSuccess
+                            if (!ok) {
+                                runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text("Instalar voces HD", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { showPiperInfo = true },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Text("Piper offline", fontSize = 12.sp, maxLines = 1)
                     }
                 }
             }
@@ -402,6 +477,37 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    if (showPiperInfo) {
+        AlertDialog(
+            onDismissRequest = { showPiperInfo = false },
+            title = { Text("Voces neuronales offline (SherpaTTS)") },
+            text = {
+                Text(
+                    "Si deseas una voz gratuita, muy cómoda y 100% sin conexión (sin depender de Google), puedes instalar SherpaTTS desde F-Droid y descargar un modelo en español de Piper (por ejemplo es_MX-claude-high o es_ES-sharvard-medium).\n\nLuego vuelve aquí o a Ajustes de texto a voz del teléfono y selecciona SherpaTTS."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showPiperInfo = false
+                    runCatching {
+                        context.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://f-droid.org/packages/org.woheller69.ttsengine/")
+                            )
+                        )
+                    }
+                }) { Text("Abrir F-Droid") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showPiperInfo = false
+                    runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+                }) { Text("Ajustes TTS") }
+            }
+        )
     }
 }
 

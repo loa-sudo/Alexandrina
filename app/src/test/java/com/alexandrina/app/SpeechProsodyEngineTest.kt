@@ -105,4 +105,66 @@ class SpeechProsodyEngineTest {
         assertTrue(openingPlan.rate < neutralPlan.rate)
         assertTrue(openingPlan.postPauseMs > neutralPlan.postPauseMs)
     }
+
+    @Test
+    fun expandsLiteraryRomanNumeralsAndExtraAbbreviations() {
+        val raw = "Capítulo IV: El siglo XIX según la ed. de 1920, aprox. 50% del tomo IX."
+        val norm = SpeechProsodyEngine.normalizeForSpeech(raw)
+        assertTrue("Got: $norm", norm.contains("capítulo 4"))
+        assertTrue("Got: $norm", norm.contains("siglo 19"))
+        assertTrue("Got: $norm", norm.contains("edición"))
+        assertTrue("Got: $norm", norm.contains("aproximadamente"))
+        assertTrue("Got: $norm", norm.contains("por ciento"))
+        assertTrue("Got: $norm", norm.contains("tomo 9"))
+    }
+
+    @Test
+    fun splitsDialogueIncisesAndVariesConsecutiveSentences() {
+        val line = "—No hace falta —explicó Elena—, todo está aquí."
+        val plan = SpeechProsodyEngine.computeSentencePlan(
+            rawText = line,
+            sentenceIndex = 2,
+            isChapterOpening = false,
+            isParagraphStart = false,
+            sameParagraphNext = true,
+            baseRate = 1.0f,
+            basePitch = 1.0f,
+            baseParagraphPauseMs = 380,
+            mode = "EXPRESSIVE",
+            dialogueVoiceStyle = true
+        )
+        assertTrue("Expected at least 3 clauses, got ${plan.clauses.size}", plan.clauses.size >= 3)
+        assertTrue(plan.clauses[0].isDialogue)
+        assertFalse(plan.clauses[1].isDialogue)
+        assertTrue(plan.clauses[2].isDialogue)
+        assertTrue("Dialogue pitch should be brighter than narrator incise", plan.clauses[0].pitch > plan.clauses[1].pitch)
+
+        val sA = SpeechProsodyEngine.computeSentencePlan(
+            rawText = "El faro iluminaba la bahía en silencio.",
+            sentenceIndex = 1,
+            isChapterOpening = false,
+            isParagraphStart = false,
+            sameParagraphNext = true,
+            baseRate = 1.0f,
+            basePitch = 1.0f,
+            baseParagraphPauseMs = 380,
+            mode = "EXPRESSIVE"
+        )
+        val sB = SpeechProsodyEngine.computeSentencePlan(
+            rawText = "El faro iluminaba la bahía en silencio.",
+            sentenceIndex = 4,
+            isChapterOpening = false,
+            isParagraphStart = false,
+            sameParagraphNext = false,
+            baseRate = 1.0f,
+            basePitch = 1.0f,
+            baseParagraphPauseMs = 380,
+            mode = "EXPRESSIVE"
+        )
+        assertTrue(
+            "Expected anti-monotony pitch/rate difference between sentences",
+            sA.clauses.first().pitch != sB.clauses.first().pitch || sA.clauses.first().rate != sB.clauses.first().rate
+        )
+        assertTrue(sB.totalPostPauseMs > sA.totalPostPauseMs)
+    }
 }

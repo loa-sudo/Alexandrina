@@ -24,6 +24,12 @@ data class DeviceVoiceInfo(
     val displayName: String = name
 )
 
+data class TtsEngineOption(
+    val packageName: String,
+    val label: String,
+    val isRecommended: Boolean = false
+)
+
 data class PlaybackUiState(
     val currentBook: BookEntity? = null,
     val chapters: List<ChapterEntity> = emptyList(),
@@ -38,6 +44,8 @@ data class PlaybackUiState(
     val isServiceActive: Boolean = false,
     val statusMessage: String? = null,
     val availableVoices: List<DeviceVoiceInfo> = emptyList(),
+    val availableEngines: List<TtsEngineOption> = emptyList(),
+    val activeEnginePackage: String = "",
     val sleepTimer: SleepTimerState = SleepTimerState.Off,
     val sleepRemainingSec: Long? = null
 )
@@ -70,6 +78,7 @@ object PlaybackCommandClient {
     const val ACTION_PREVIEW_VOICE = "com.alexandrina.app.action.PREVIEW_VOICE"
     const val ACTION_APPLY_TTS_CONFIG = "com.alexandrina.app.action.APPLY_TTS_CONFIG"
     const val ACTION_REFRESH_VOICES = "com.alexandrina.app.action.REFRESH_VOICES"
+    const val ACTION_SELECT_ENGINE = "com.alexandrina.app.action.SELECT_ENGINE"
     const val ACTION_STOP = "com.alexandrina.app.action.STOP"
 
     const val EXTRA_BOOK_ID = "book_id"
@@ -81,6 +90,7 @@ object PlaybackCommandClient {
     const val EXTRA_SLEEP_MODE = "sleep_mode" // OFF, END_OF_CHAPTER, MINUTES
     const val EXTRA_SLEEP_MINUTES = "sleep_minutes"
     const val EXTRA_VOICE_NAME = "voice_name"
+    const val EXTRA_ENGINE_PACKAGE = "engine_package"
 
     private fun dispatch(
         context: Context,
@@ -216,6 +226,11 @@ object PlaybackCommandClient {
 
     fun refreshVoices(context: Context) =
         dispatch(context, ACTION_REFRESH_VOICES, useForeground = false)
+
+    fun selectTtsEngine(context: Context, packageName: String) =
+        dispatch(context, ACTION_SELECT_ENGINE, useForeground = false) {
+            putExtra(EXTRA_ENGINE_PACKAGE, packageName)
+        }
 
     fun stop(context: Context) =
         dispatch(context, ACTION_STOP, useForeground = false, requireActiveService = true)

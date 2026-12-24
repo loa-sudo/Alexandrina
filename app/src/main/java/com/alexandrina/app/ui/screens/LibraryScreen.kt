@@ -77,6 +77,7 @@ import com.alexandrina.app.data.db.ShelfEntity
 import com.alexandrina.app.data.prefs.AppPreferences
 import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.ui.ScanProgressState
+import com.alexandrina.app.ui.components.AlexandrinaRavenBadge
 import com.alexandrina.app.ui.components.BookCoverView
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
@@ -179,6 +180,8 @@ fun LibraryScreen(
                 .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            AlexandrinaRavenBadge(size = 32.dp)
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = "Biblioteca",
                 style = MaterialTheme.typography.headlineMedium,
@@ -356,20 +359,7 @@ fun LibraryScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Surface(
-                        color = palette.accentContainer,
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier.size(72.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Headphones,
-                                contentDescription = null,
-                                tint = palette.accent,
-                                modifier = Modifier.size(34.dp)
-                            )
-                        }
-                    }
+                    AlexandrinaRavenBadge(size = 72.dp)
                     Spacer(Modifier.height(16.dp))
                     Text(
                         text = "Tu biblioteca está vacía",

@@ -42,14 +42,37 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.Dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.alexandrina.app.R
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.service.PlaybackUiState
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
 import java.io.File
+
+@Composable
+fun AlexandrinaRavenBadge(
+    size: Dp = 34.dp,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(size * 0.28f),
+        color = Color(0xFF9F1239),
+        shadowElevation = if (size >= 48.dp) 4.dp else 1.dp,
+        modifier = modifier.size(size)
+    ) {
+        Icon(
+            painter = painterResource(id = R.drawable.ic_launcher_foreground),
+            contentDescription = "Alexandrina",
+            tint = Color.Unspecified,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
 
 private val CoverPalettePairs = listOf(
     Color(0xFF9F1239) to Color(0xFF6B0B26), // Rojo Vino editorial

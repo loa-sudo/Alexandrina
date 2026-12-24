@@ -40,6 +40,10 @@ data class AppPreferences(
     val speechPitch: Float = 1.0f,
     val paragraphPauseMs: Int = 380,
     val prosodyMode: String = "EXPRESSIVE", // EXPRESSIVE, NATURAL, FLAT
+    val voiceTimbrePreset: String = "WARM", // WARM, NIGHT, CLEAR, DIRECT
+    val ttsEnginePackage: String = "",
+    val dialogueVoiceStyle: Boolean = true,
+    val ttsDialogueVoiceName: String = "",
     val skipSeconds: Int = 15,
     val autoAdvanceChapter: Boolean = true,
     val autoBackupToFolder: Boolean = true,
@@ -70,6 +74,10 @@ class AppPreferencesRepository(context: Context) {
         val SPEECH_PITCH = floatPreferencesKey("speech_pitch")
         val PARAGRAPH_PAUSE = intPreferencesKey("paragraph_pause_ms")
         val PROSODY_MODE = stringPreferencesKey("prosody_mode")
+        val VOICE_TIMBRE_PRESET = stringPreferencesKey("voice_timbre_preset")
+        val TTS_ENGINE_PACKAGE = stringPreferencesKey("tts_engine_package")
+        val DIALOGUE_VOICE_STYLE = booleanPreferencesKey("dialogue_voice_style")
+        val TTS_DIALOGUE_VOICE = stringPreferencesKey("tts_dialogue_voice_name")
         val SKIP_SECONDS = intPreferencesKey("skip_seconds")
         val AUTO_ADVANCE = booleanPreferencesKey("auto_advance_chapter")
         val AUTO_BACKUP = booleanPreferencesKey("auto_backup_to_folder")
@@ -100,6 +108,10 @@ class AppPreferencesRepository(context: Context) {
             speechPitch = (p[Keys.SPEECH_PITCH] ?: 1.0f).coerceIn(0.6f, 1.4f),
             paragraphPauseMs = (p[Keys.PARAGRAPH_PAUSE] ?: 380).coerceIn(0, 1500),
             prosodyMode = p[Keys.PROSODY_MODE] ?: "EXPRESSIVE",
+            voiceTimbrePreset = p[Keys.VOICE_TIMBRE_PRESET] ?: "WARM",
+            ttsEnginePackage = p[Keys.TTS_ENGINE_PACKAGE] ?: "",
+            dialogueVoiceStyle = p[Keys.DIALOGUE_VOICE_STYLE] ?: true,
+            ttsDialogueVoiceName = p[Keys.TTS_DIALOGUE_VOICE] ?: "",
             skipSeconds = (p[Keys.SKIP_SECONDS] ?: 15).coerceIn(5, 60),
             autoAdvanceChapter = p[Keys.AUTO_ADVANCE] ?: true,
             autoBackupToFolder = p[Keys.AUTO_BACKUP] ?: true,
@@ -135,6 +147,10 @@ class AppPreferencesRepository(context: Context) {
             prefs[Keys.SPEECH_PITCH] = next.speechPitch.coerceIn(0.6f, 1.4f)
             prefs[Keys.PARAGRAPH_PAUSE] = next.paragraphPauseMs.coerceIn(0, 1500)
             prefs[Keys.PROSODY_MODE] = next.prosodyMode
+            prefs[Keys.VOICE_TIMBRE_PRESET] = next.voiceTimbrePreset
+            prefs[Keys.TTS_ENGINE_PACKAGE] = next.ttsEnginePackage
+            prefs[Keys.DIALOGUE_VOICE_STYLE] = next.dialogueVoiceStyle
+            prefs[Keys.TTS_DIALOGUE_VOICE] = next.ttsDialogueVoiceName
             prefs[Keys.SKIP_SECONDS] = next.skipSeconds.coerceIn(5, 60)
             prefs[Keys.AUTO_ADVANCE] = next.autoAdvanceChapter
             prefs[Keys.AUTO_BACKUP] = next.autoBackupToFolder

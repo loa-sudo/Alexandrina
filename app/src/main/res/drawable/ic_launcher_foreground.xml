@@ -4,33 +4,56 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Left open book page -->
+    <!-- Delicate horizontal editorial perch -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M39,73.5 L69,73.5"
+        android:strokeColor="#FAF9F6"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.1" />
+
+    <!-- Slender legs & claws perched on the bar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50.5,62.5 L49.0,73.0 M49.3,70.2 L46.2,73.3 M55.8,62.2 L57.4,73.0 M57.2,70.2 L60.2,73.3"
+        android:strokeColor="#FAF9F6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+
+    <!-- Sleek, regal perched white raven in profile facing right (Crema Hueso #FAF9F6) -->
     <path
         android:fillColor="#FAF9F6"
-        android:pathData="M52,37 C46,33 38,32 32,34 L32,69 C38,67 46,68 52,72 Z" />
-    <!-- Right open book page -->
+        android:pathData="M53.5,25.2 C48.8,24.8 45.2,27.8 44.0,32.0 C42.8,36.2 40.5,39.2 38.0,43.8 C35.5,48.4 35.6,54.2 37.8,59.2 L26.5,79.2 C26.1,79.9 26.9,80.6 27.6,80.2 L31.8,77.6 L31.2,81.4 C31.1,82.2 32.1,82.7 32.8,82.1 L43.4,71.2 L47.8,63.2 C51.2,63.8 55.2,63.2 58.5,60.8 C62.8,57.7 64.5,52.2 63.6,47.0 C62.9,43.2 60.4,39.5 59.8,36.8 C59.6,35.7 60.0,35.0 60.7,34.7 C65.2,34.5 69.8,34.8 73.9,36.3 C74.7,36.6 75.2,35.8 74.6,35.0 C71.6,31.3 66.8,28.8 60.8,28.4 C59.0,26.4 56.6,25.5 53.5,25.2 Z" />
+
+    <!-- Tapered negative-space wing separation arc (hand-inked editorial cutout) -->
+    <path
+        android:fillColor="#9F1239"
+        android:pathData="M53.8,39.8 C51.2,43.0 50.6,47.5 49.0,52.2 C47.3,57.2 44.2,61.6 39.2,65.2 C42.8,61.5 45.2,56.5 46.8,51.2 C48.2,46.6 49.8,42.5 53.8,39.8 Z" />
+
+    <!-- Subtle throat hackle feather contour -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M56.2,37.8 Q58.5,41.0 57.5,44.2"
+        android:strokeColor="#9F1239"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.2" />
+
+    <!-- Beak parting line following the gentle raven hook -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M59.8,32.0 Q66.2,32.3 73.2,35.2"
+        android:strokeColor="#9F1239"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.25" />
+
+    <!-- Eye cutout -->
+    <path
+        android:fillColor="#9F1239"
+        android:pathData="M55.8,28.5 A1.75,1.75 0 1,1 55.79,28.5 Z" />
+
+    <!-- Specular eye highlight -->
     <path
         android:fillColor="#FAF9F6"
-        android:pathData="M56,37 C62,33 70,32 76,34 L76,69 C70,67 62,68 56,72 Z" />
-    <!-- Outer left soundwave arc -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M27,40 C22,48 22,58 27,66"
-        android:strokeColor="#FAF9F6"
-        android:strokeLineCap="round"
-        android:strokeWidth="3.2" />
-    <!-- Outer right soundwave arc -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M81,40 C86,48 86,58 81,66"
-        android:strokeColor="#FAF9F6"
-        android:strokeLineCap="round"
-        android:strokeWidth="3.2" />
-    <!-- Subtle book spine bottom ribbon -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M48,73 Q54,77 60,73"
-        android:strokeColor="#FAF9F6"
-        android:strokeLineCap="round"
-        android:strokeWidth="2.8" />
+        android:pathData="M56.3,29.1 A0.6,0.6 0 1,1 56.29,29.1 Z" />
 </vector>
