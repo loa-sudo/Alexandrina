@@ -1,6 +1,7 @@
 package com.alexandrina.app
 
 import com.alexandrina.app.service.PcmAudioBuffer
+import com.alexandrina.app.service.SoundEnhancerConfig
 import com.alexandrina.app.service.TtsAudioMaster
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -45,10 +46,13 @@ class TtsAudioMasterTest {
             assertEquals(1, mastered.channels)
             // Cosine fade-in starts near zero (no digital pop)
             assertTrue("Expected fade-in near zero for $preset", abs(mastered.samples.first().toInt()) < 50)
-            // Exact trailing zero samples for breathing room
+            // Exact trailing silence after the optional 43ms damped room reflection tail
             assertTrue(mastered.samples.size > expectedTailFrames)
-            val tailSlice = mastered.samples.copyOfRange(mastered.samples.size - expectedTailFrames, mastered.samples.size)
-            assertTrue("Expected silent tail for $preset", tailSlice.all { it.toInt() == 0 })
+            val reflectionTailFrames = if (preset == "DIRECT") 0 else ((sr * 45L) / 1000L).toInt()
+            val cleanSilentStart = (mastered.samples.size - expectedTailFrames + reflectionTailFrames)
+                .coerceAtMost(mastered.samples.size)
+            val tailSlice = mastered.samples.copyOfRange(cleanSilentStart, mastered.samples.size)
+            assertTrue("Expected silent tail after reflection decay for $preset", tailSlice.isNotEmpty() && tailSlice.all { it.toInt() == 0 })
             // Soft limiter keeps high-amplitude signals strictly within 16-bit bounds
             assertTrue(mastered.samples.all { it in Short.MIN_VALUE..Short.MAX_VALUE })
         }
@@ -57,6 +61,34 @@ class TtsAudioMasterTest {
         val directEnergy = TtsAudioMaster.masterClause(raw, "DIRECT", 0L).samples.sumOf { abs(it.toLong()) }
         val nightEnergy = TtsAudioMaster.masterClause(raw, "NIGHT", 0L).samples.sumOf { abs(it.toLong()) }
         assertTrue("Expected NIGHT preset to attenuate harsh 5.5kHz energy", nightEnergy < directEnergy)
+    }
+
+    @Test
+    fun appliesWarmthAntiMetallicAndRoomAmbienceFromSoundEnhancerConfig() {
+        val sr = 22050
+        // 1. Low-shelf warmth boosts 150 Hz energy
+        val lowTone = makeSine(sampleRate = sr, freqHz = 150.0, frames = 4410, amplitude = 0.5)
+        val dryLow = TtsAudioMaster.masterClause(lowTone, SoundEnhancerConfig("WARM", warmth = 0f, antiMetallic = 0f, roomAmbience = 0f), 0L)
+        val warmLow = TtsAudioMaster.masterClause(lowTone, SoundEnhancerConfig("WARM", warmth = 1f, antiMetallic = 0f, roomAmbience = 0f), 0L)
+        val dryLowE = dryLow.samples.sumOf { abs(it.toLong()) }
+        val warmLowE = warmLow.samples.sumOf { abs(it.toLong()) }
+        assertTrue("Expected warmth slider to boost 150Hz body", warmLowE > dryLowE)
+
+        // 2. Anti-metallic slider attenuates harsh 3.45 kHz energy
+        val harshTone = makeSine(sampleRate = sr, freqHz = 3450.0, frames = 4410, amplitude = 0.7)
+        val dryHarsh = TtsAudioMaster.masterClause(harshTone, SoundEnhancerConfig("WARM", warmth = 0f, antiMetallic = 0f, roomAmbience = 0f), 0L)
+        val smoothHarsh = TtsAudioMaster.masterClause(harshTone, SoundEnhancerConfig("WARM", warmth = 0f, antiMetallic = 1f, roomAmbience = 0f), 0L)
+        assertTrue(
+            "Expected anti-metallic slider to attenuate 3.45kHz harshness",
+            smoothHarsh.samples.sumOf { abs(it.toLong()) } < dryHarsh.samples.sumOf { abs(it.toLong()) }
+        )
+
+        // 3. Room ambience writes gentle early reflection energy into the post-clause tail
+        val pulse = makeSine(sampleRate = sr, freqHz = 600.0, frames = 2205, amplitude = 0.7)
+        val withRoom = TtsAudioMaster.masterClause(pulse, SoundEnhancerConfig("WARM", warmth = 0f, antiMetallic = 0f, roomAmbience = 0.9f), 120L)
+        val reflectionStart = 2205 + 100
+        val reflectionWindow = withRoom.samples.copyOfRange(reflectionStart, reflectionStart + 500)
+        assertTrue("Expected early reflection ambience energy after voice ends", reflectionWindow.any { abs(it.toInt()) > 5 })
     }
 
     @Test

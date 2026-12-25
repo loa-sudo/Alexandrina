@@ -2,6 +2,7 @@ package com.alexandrina.app.ui.screens
 
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,9 +25,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
@@ -46,6 +49,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -61,22 +65,32 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.alexandrina.app.R
+import com.alexandrina.app.data.db.BookDedicationEntity
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.BookShelfCrossRef
 import com.alexandrina.app.data.db.ChapterSummaryRow
 import com.alexandrina.app.data.db.ShelfEntity
 import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.ui.components.BookCoverView
+import com.alexandrina.app.ui.components.TreeRatingCard
+import com.alexandrina.app.ui.components.TreeStageGraphic
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -87,6 +101,7 @@ fun BookDetailScreen(
     chapters: List<ChapterSummaryRow>,
     shelves: List<ShelfEntity>,
     memberships: List<BookShelfCrossRef>,
+    dedications: List<BookDedicationEntity> = emptyList(),
     isParsing: Boolean,
     speechRate: Float,
     onBack: () -> Unit,
@@ -96,10 +111,13 @@ fun BookDetailScreen(
     onToggleBookInShelf: (shelfId: String, add: Boolean) -> Unit,
     onCreateShelf: (String) -> Unit,
     onDeleteBook: () -> Unit,
-    onUpdateMetadata: (title: String, author: String, description: String) -> Unit
+    onUpdateMetadata: (title: String, author: String, description: String) -> Unit,
+    onRateBook: (Int) -> Unit = {},
+    onOpenShareSheet: (dedicationOnly: Boolean) -> Unit = {}
 ) {
     val palette = LocalAlexandrinaPalette.current
     var synopsisExpanded by remember(book.id) { mutableStateOf(true) }
+    var chainExpanded by remember(book.id) { mutableStateOf(false) }
     var chapterFilter by remember(book.id) { mutableStateOf("") }
     var showMoveSheet by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -253,7 +271,7 @@ fun BookDetailScreen(
                 }
             }
 
-            // Segmented 2-button action card: Mover | Eliminar
+            // Segmented 3-button action card: Estanterías | Dedicar | Eliminar
             item {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -284,18 +302,27 @@ fun BookDetailScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(Modifier.height(4.dp))
-                            Text(
-                                "Mover",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = palette.textPrimary
-                            )
+                            Text("Estanterías", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
                         }
-                        Box(
+                        Box(modifier = Modifier.width(1.dp).height(36.dp).background(palette.outline))
+                        Column(
                             modifier = Modifier
-                                .width(1.dp)
-                                .height(36.dp)
-                                .background(palette.outline)
-                        )
+                                .weight(1f)
+                                .fillMaxSize()
+                                .clickable { onOpenShareSheet(false) },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.CardGiftcard,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text("Compartir", style = MaterialTheme.typography.labelMedium, color = palette.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                        Box(modifier = Modifier.width(1.dp).height(36.dp).background(palette.outline))
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -311,11 +338,149 @@ fun BookDetailScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Spacer(Modifier.height(4.dp))
+                            Text("Eliminar", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
+                        }
+                    }
+                }
+            }
+
+            // Evolutionary Tree Rating Card (1 dry branch .. 5 lush branches)
+            item {
+                Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+                    TreeRatingCard(rating = book.rating, onRate = onRateBook)
+                }
+            }
+
+            // Ex Libris Dedication Card & Reader Chain
+            item {
+                val dateFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale("es", "ES")) }
+                val latestDed = dedications.lastOrNull()
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (latestDed != null) Color(0xFFFAF9F6) else palette.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .border(
+                            width = if (latestDed != null) 1.5.dp else 1.dp,
+                            color = if (latestDed != null) Color(0xFF9F1239) else palette.outline.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .animateContentSize()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        if (latestDed != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_alexandrina_seal),
+                                    contentDescription = null,
+                                    colorFilter = ColorFilter.tint(Color(0xFF9F1239)),
+                                    modifier = Modifier.size(38.dp)
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "EX LIBRIS · DEDICATORIA",
+                                        fontSize = 10.sp,
+                                        letterSpacing = 1.4.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF9F1239)
+                                    )
+                                    Text(
+                                        "De ${latestDed.senderAlias} para ${latestDed.recipientAlias} · ${dateFmt.format(Date(latestDed.createdAt))}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF655A54)
+                                    )
+                                }
+                                if (latestDed.treeRating > 0) {
+                                    TreeStageGraphic(stage = latestDed.treeRating, modifier = Modifier.size(26.dp))
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
                             Text(
-                                "Eliminar",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = palette.textPrimary
+                                "«${latestDed.message}»",
+                                fontFamily = FontRegistry.LiterataFamily,
+                                fontStyle = FontStyle.Italic,
+                                fontSize = 14.5.sp,
+                                lineHeight = 20.sp,
+                                color = Color(0xFF1F1B18)
                             )
+                            if (dedications.size > 1) {
+                                Spacer(Modifier.height(6.dp))
+                                TextButton(
+                                    onClick = { chainExpanded = !chainExpanded },
+                                    contentPadding = PaddingValues(0.dp)
+                                ) {
+                                    Text(
+                                        if (chainExpanded) "Ocultar cadena anterior" else "Ver cadena de ${dedications.size} lectores",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF9F1239)
+                                    )
+                                }
+                                if (chainExpanded) {
+                                    dedications.dropLast(1).asReversed().forEach { prev ->
+                                        HorizontalDivider(color = Color(0x339F1239), modifier = Modifier.padding(vertical = 6.dp))
+                                        Text(
+                                            "De ${prev.senderAlias} para ${prev.recipientAlias} · ${dateFmt.format(Date(prev.createdAt))}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF9F1239)
+                                        )
+                                        Text(
+                                            "«${prev.message}»",
+                                            fontFamily = FontRegistry.LiterataFamily,
+                                            fontStyle = FontStyle.Italic,
+                                            fontSize = 13.sp,
+                                            color = Color(0xFF3E3530)
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = { onOpenShareSheet(true) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Escribir", fontSize = 12.sp)
+                                }
+                                Button(
+                                    onClick = { onOpenShareSheet(false) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9F1239), contentColor = Color(0xFFFAF9F6)),
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.CardGiftcard, null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("Regalar", fontSize = 12.sp)
+                                }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Ex Libris",
+                                        fontFamily = FontRegistry.LiterataFamily,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 15.sp,
+                                        color = palette.textPrimary
+                                    )
+                                    Text(
+                                        "Deja una dedicatoria personal o regala este libro con su postal.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.textSecondary
+                                    )
+                                }
+                                TextButton(onClick = { onOpenShareSheet(true) }) {
+                                    Text("Dedicar", color = palette.accent)
+                                }
+                            }
                         }
                     }
                 }

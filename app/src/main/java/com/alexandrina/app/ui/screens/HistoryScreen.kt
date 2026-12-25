@@ -19,11 +19,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -51,7 +53,8 @@ fun HistoryScreen(
     books: List<BookEntity>,
     history: List<ListeningHistoryEntity>,
     onResumeEntry: (BookEntity, Int, Int) -> Unit,
-    onClearHistory: () -> Unit
+    onClearHistory: () -> Unit,
+    onBack: (() -> Unit)? = null
 ) {
     val palette = LocalAlexandrinaPalette.current
     val bookMap = remember(books) { books.associateBy { it.id } }
@@ -81,6 +84,16 @@ fun HistoryScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (onBack != null) {
+                    IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Volver",
+                            tint = palette.textPrimary
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Historial", style = MaterialTheme.typography.headlineMedium, color = palette.textPrimary)
                     Text(

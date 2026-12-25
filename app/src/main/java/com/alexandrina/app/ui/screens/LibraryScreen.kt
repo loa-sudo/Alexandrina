@@ -28,12 +28,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Backup
+import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -60,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,6 +82,7 @@ import com.alexandrina.app.parsers.SentenceSegmenter
 import com.alexandrina.app.ui.ScanProgressState
 import com.alexandrina.app.ui.components.AlexandrinaRavenBadge
 import com.alexandrina.app.ui.components.BookCoverView
+import com.alexandrina.app.ui.components.MiniTreeRatingBadge
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
 
@@ -94,6 +98,7 @@ private enum class LibrarySort(val label: String) {
     RECENT("Recientes"),
     TITLE("Título (A–Z)"),
     PROGRESS("Progreso"),
+    RATING("Mejor calificados"),
     ADDED("Añadidos")
 }
 
@@ -118,13 +123,16 @@ fun LibraryScreen(
     onCreateShelf: (String) -> Unit,
     onDeleteShelf: (ShelfEntity) -> Unit,
     onToggleBookInShelf: (String, String, Boolean) -> Unit,
-    onQuickBackup: () -> Unit
+    onQuickBackup: () -> Unit,
+    onOpenHistory: () -> Unit = {},
+    onShareDedicateBook: (BookEntity) -> Unit = {}
 ) {
     val palette = LocalAlexandrinaPalette.current
     var selectedShelfId by remember { mutableStateOf("ALL") }
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf(LibraryFilter.ALL) }
+    var minRatingFilter by remember { mutableIntStateOf(0) }
     var sort by remember { mutableStateOf(LibrarySort.RECENT) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
@@ -142,7 +150,7 @@ fun LibraryScreen(
         map
     }
 
-    val filteredBooks = remember(books, memberships, selectedShelfId, searchQuery, filter, sort) {
+    val filteredBooks = remember(books, memberships, selectedShelfId, searchQuery, filter, minRatingFilter, sort) {
         val q = searchQuery.trim().lowercase()
         val inShelfIds = if (selectedShelfId == "ALL") null else {
             memberships.filter { it.shelfId == selectedShelfId }.map { it.bookId }.toSet()
@@ -157,12 +165,20 @@ fun LibraryScreen(
                 LibraryFilter.DONE -> b.progressPercent >= 99.5f
                 LibraryFilter.AUDIO -> b.format == "AUDIO"
             }
-            shelfOk && queryOk && filterOk
+            val ratingOk = when (minRatingFilter) {
+                0 -> true
+                else -> b.rating >= minRatingFilter
+            }
+            shelfOk && queryOk && filterOk && ratingOk
         }.let { list ->
             when (sort) {
                 LibrarySort.RECENT -> list.sortedByDescending { maxOf(it.lastOpenedAt, it.addedAt) }
                 LibrarySort.TITLE -> list.sortedBy { it.title.lowercase() }
                 LibrarySort.PROGRESS -> list.sortedByDescending { it.progressPercent }
+                LibrarySort.RATING -> list.sortedWith(
+                    compareByDescending<BookEntity> { it.rating }
+                        .thenByDescending { maxOf(it.lastOpenedAt, it.addedAt) }
+                )
                 LibrarySort.ADDED -> list.sortedByDescending { it.addedAt }
             }
         }
@@ -200,6 +216,13 @@ fun LibraryScreen(
                 )
             }
             Spacer(Modifier.weight(1f))
+            IconButton(onClick = onOpenHistory) {
+                Icon(
+                    imageVector = Icons.Rounded.History,
+                    contentDescription = "Historial de lectura",
+                    tint = palette.textPrimary
+                )
+            }
             IconButton(onClick = {
                 searchExpanded = !searchExpanded
                 if (!searchExpanded) searchQuery = ""
@@ -472,6 +495,25 @@ fun LibraryScreen(
                         )
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                Text("Calificación (ramas)", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
+                Spacer(Modifier.height(6.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(
+                        listOf(
+                            0 to "Todos",
+                            5 to "5 ramas",
+                            4 to "4+ ramas",
+                            1 to "Calificados"
+                        )
+                    ) { (minR, lbl) ->
+                        FilterChip(
+                            selected = minRatingFilter == minR,
+                            onClick = { minRatingFilter = minR },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
                 Spacer(Modifier.height(22.dp))
             }
         }
@@ -494,6 +536,10 @@ fun LibraryScreen(
                 QuickActionRow("Abrir para leer texto", Icons.AutoMirrored.Rounded.MenuBook) {
                     quickActionBook = null
                     onOpenBook(book, false)
+                }
+                QuickActionRow("Dedicar y compartir", Icons.Rounded.CardGiftcard, tint = palette.accent) {
+                    quickActionBook = null
+                    onShareDedicateBook(book)
                 }
                 QuickActionRow("Asignar a estanterías", Icons.Rounded.CreateNewFolder) {
                     quickActionBook = null
@@ -680,6 +726,15 @@ private fun BookGridCard(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+
+            if (book.rating > 0) {
+                MiniTreeRatingBadge(
+                    rating = book.rating,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
                 )
             }
 

@@ -56,5 +56,5 @@ jobs:
             gh release create "$TAG" "Alexandrina-${TAG}.apk" \
               --latest \
               --title "Alexandrina ${TAG}" \
-              --notes "Versión ${TAG} de Alexandrina (Android nativo, 100% local): optimización profunda de memoria, estabilidad y batería (R8 + almacenamiento de capítulos fuera de SQLite), voces filtradas exclusivamente en español con entonación dinámica, nueva vista de detalle de libro con sinopsis y barra ondulada, selección libre de frases/palabras con diccionario, alineación centrada/negrita/itálica, búsqueda de capítulos en toda la biblioteca y corrección de toque en pausa."
+              --notes "Versión ${TAG} de Alexandrina (Android nativo): voces neuronales en español en red con caché por capítulos para escucha offline + mejorador acústico local de 4 controles (sin F-Droid), nuevo emblema de cuervo lector estilo grabado clásico en crema hueso sobre rojo vino, calificación con árbol evolutivo de 1 a 5 ramas, menús simplificados de 4 pestañas con Historial en Biblioteca, páginas Ex Libris con cadena de dedicatorias y compartición descentralizada (.alexbook, archivo original + postal, QR Wi-Fi local y pestaña Comunidad para solicitudes e intercambios)."
           fi

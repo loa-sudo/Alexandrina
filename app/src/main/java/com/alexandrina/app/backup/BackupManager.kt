@@ -5,9 +5,11 @@ import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import com.alexandrina.app.data.FolderScanner
 import com.alexandrina.app.data.db.AlexandrinaDatabase
+import com.alexandrina.app.data.db.BookDedicationEntity
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.BookShelfCrossRef
 import com.alexandrina.app.data.db.BookmarkEntity
+import com.alexandrina.app.data.db.CommunityExchangeEntity
 import com.alexandrina.app.data.db.CustomFontEntity
 import com.alexandrina.app.data.db.ListeningHistoryEntity
 import com.alexandrina.app.data.db.ShelfEntity
@@ -50,7 +52,8 @@ data class BookProgressBackup(
     val progressPercent: Float,
     val listenedSeconds: Long,
     val lastOpenedAt: Long,
-    val chapters: List<ChapterProgressBackup> = emptyList()
+    val chapters: List<ChapterProgressBackup> = emptyList(),
+    val rating: Int = 0
 )
 
 @Serializable
@@ -117,8 +120,38 @@ data class CustomFontBackup(
 )
 
 @Serializable
+data class DedicationBackup(
+    val id: String,
+    val bookId: String,
+    val senderAlias: String,
+    val recipientAlias: String,
+    val message: String,
+    val treeRating: Int = 0,
+    val createdAt: Long = 0L,
+    val orderIndex: Int = 0
+)
+
+@Serializable
+data class CommunityExchangeBackup(
+    val id: String,
+    val kind: String,
+    val bookTitle: String,
+    val bookAuthor: String = "",
+    val preferredFormat: String = "EPUB",
+    val treeRating: Int = 0,
+    val offerOrSeekNote: String = "",
+    val dedicationPreview: String = "",
+    val readerAlias: String = "",
+    val contactInfo: String = "",
+    val linkedBookId: String? = null,
+    val isMine: Boolean = false,
+    val isFulfilled: Boolean = false,
+    val createdAt: Long = 0L
+)
+
+@Serializable
 data class AlexandrinaBackupPayload(
-    val version: Int = 1,
+    val version: Int = 2,
     val exportedAt: Long = System.currentTimeMillis(),
     val settings: AppPreferences = AppPreferences(),
     val books: List<BookProgressBackup> = emptyList(),
@@ -126,7 +159,9 @@ data class AlexandrinaBackupPayload(
     val memberships: List<ShelfMembershipBackup> = emptyList(),
     val bookmarks: List<BookmarkBackup> = emptyList(),
     val history: List<HistoryBackup> = emptyList(),
-    val customFonts: List<CustomFontBackup> = emptyList()
+    val customFonts: List<CustomFontBackup> = emptyList(),
+    val dedications: List<DedicationBackup> = emptyList(),
+    val communityExchanges: List<CommunityExchangeBackup> = emptyList()
 )
 
 data class RestoreSummary(
@@ -182,7 +217,8 @@ class BackupManager(
                 progressPercent = b.progressPercent,
                 listenedSeconds = b.listenedSeconds,
                 lastOpenedAt = b.lastOpenedAt,
-                chapters = chs
+                chapters = chs,
+                rating = b.rating
             )
         }
 
@@ -210,9 +246,23 @@ class BackupManager(
         val fonts = db.customFontDao().getAll().map { f ->
             CustomFontBackup(f.id, f.displayName, "custom_fonts/${File(f.filePath).name}", f.addedAt)
         }
+        val dedications = db.dedicationDao().getAll().map { d ->
+            DedicationBackup(
+                d.id, d.bookId, d.senderAlias, d.recipientAlias,
+                d.message, d.treeRating, d.createdAt, d.orderIndex
+            )
+        }
+        val exchanges = db.communityExchangeDao().getAll().map { e ->
+            CommunityExchangeBackup(
+                e.id, e.kind, e.bookTitle, e.bookAuthor, e.preferredFormat,
+                e.treeRating, e.offerOrSeekNote, e.dedicationPreview,
+                e.readerAlias, e.contactInfo, e.linkedBookId, e.isMine,
+                e.isFulfilled, e.createdAt
+            )
+        }
 
         AlexandrinaBackupPayload(
-            version = 1,
+            version = 2,
             exportedAt = System.currentTimeMillis(),
             settings = settings,
             books = bookBackups,
@@ -220,7 +270,9 @@ class BackupManager(
             memberships = memberships,
             bookmarks = bookmarks,
             history = history,
-            customFonts = fonts
+            customFonts = fonts,
+            dedications = dedications,
+            communityExchanges = exchanges
         )
     }
 
@@ -368,7 +420,8 @@ class BackupManager(
                         currentAudioPositionMs = bp.currentAudioPositionMs,
                         progressPercent = bp.progressPercent,
                         listenedSeconds = maxOf(target.listenedSeconds, bp.listenedSeconds),
-                        lastOpenedAt = maxOf(target.lastOpenedAt, bp.lastOpenedAt)
+                        lastOpenedAt = maxOf(target.lastOpenedAt, bp.lastOpenedAt),
+                        rating = if (bp.rating > 0) bp.rating else target.rating
                     )
                 )
                 for (ch in bp.chapters) {
@@ -425,6 +478,47 @@ class BackupManager(
                         null, it.coverSeed, it.chapterIndex, it.chapterTitle,
                         it.sentenceIndex, it.audioPositionMs, it.progressPercent,
                         it.durationSec, it.completedChapter, it.timestamp
+                    )
+                }
+            )
+        }
+        // Restore dedications whose book exists locally
+        val localBookIds = localBooks.map { it.id }.toSet()
+        val validDedications = payload.dedications.filter { it.bookId in localBookIds }
+        if (validDedications.isNotEmpty()) {
+            db.dedicationDao().upsertAll(
+                validDedications.map {
+                    BookDedicationEntity(
+                        id = it.id,
+                        bookId = it.bookId,
+                        senderAlias = it.senderAlias,
+                        recipientAlias = it.recipientAlias,
+                        message = it.message,
+                        treeRating = it.treeRating,
+                        createdAt = it.createdAt,
+                        orderIndex = it.orderIndex
+                    )
+                }
+            )
+        }
+        if (payload.communityExchanges.isNotEmpty()) {
+            db.communityExchangeDao().upsertAll(
+                payload.communityExchanges.map {
+                    CommunityExchangeEntity(
+                        id = it.id,
+                        kind = it.kind,
+                        bookTitle = it.bookTitle,
+                        bookAuthor = it.bookAuthor,
+                        preferredFormat = it.preferredFormat,
+                        treeRating = it.treeRating,
+                        offerOrSeekNote = it.offerOrSeekNote,
+                        dedicationPreview = it.dedicationPreview,
+                        readerAlias = it.readerAlias,
+                        contactInfo = it.contactInfo,
+                        linkedBookId = it.linkedBookId,
+                        isMine = it.isMine,
+                        isFulfilled = it.isFulfilled,
+                        createdAt = it.createdAt
                     )
                 }
             )

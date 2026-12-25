@@ -1,7 +1,9 @@
 package com.alexandrina.app
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -11,17 +13,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.LibraryBooks
-import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -38,21 +46,41 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.service.PlaybackCommandClient
 import com.alexandrina.app.service.PlaybackStateHolder
 import com.alexandrina.app.ui.MainViewModel
 import com.alexandrina.app.ui.components.MiniPlayerBar
+import com.alexandrina.app.ui.components.ShareDedicationSheet
+import com.alexandrina.app.ui.components.TreeStageGraphic
 import com.alexandrina.app.ui.screens.BookDetailScreen
 import com.alexandrina.app.ui.screens.BookExperienceScreen
+import com.alexandrina.app.ui.screens.CommunityScreen
 import com.alexandrina.app.ui.screens.HistoryScreen
 import com.alexandrina.app.ui.screens.LibraryScreen
 import com.alexandrina.app.ui.screens.SearchScreen
 import com.alexandrina.app.ui.screens.SettingsScreen
 import com.alexandrina.app.ui.theme.AlexandrinaPalettes
 import com.alexandrina.app.ui.theme.AlexandrinaTheme
+import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
+
+private data class ShareSheetRequest(
+    val book: BookEntity,
+    val dedicationOnly: Boolean = false,
+    val recipientPreset: String = ""
+)
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -71,12 +99,27 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        handleIncomingIntent(intent)
+
         setContent {
             val prefs by viewModel.preferences.collectAsState()
             val palette = remember(prefs.paletteId) { AlexandrinaPalettes.byId(prefs.paletteId) }
             AlexandrinaTheme(palette = palette) {
                 AlexandrinaRoot(viewModel = viewModel, activity = this)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            val uri: Uri = intent.data ?: return
+            viewModel.importSharedPackageOrCard(uri)
         }
     }
 }
@@ -91,6 +134,9 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     val bookmarks by viewModel.bookmarks.collectAsState()
     val history by viewModel.history.collectAsState()
     val customFonts by viewModel.customFonts.collectAsState()
+    val dedications by viewModel.dedications.collectAsState()
+    val communityExchanges by viewModel.communityExchanges.collectAsState()
+    val giftReveal by viewModel.giftRevealState.collectAsState()
     val scanState by viewModel.scanState.collectAsState()
     val playback by viewModel.playbackState.collectAsState()
 
@@ -111,8 +157,10 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     val uiMessage by viewModel.uiMessage.collectAsState()
     val pendingBackupPromptUri by viewModel.pendingBackupPromptUri.collectAsState()
 
-    var currentTab by remember { mutableIntStateOf(0) }
+    var currentTab by remember { mutableIntStateOf(0) } // 0=Biblioteca, 1=Explorar, 2=Comunidad, 3=Ajustes
+    var showHistoryOverlay by remember { mutableStateOf(false) }
     var openInitialAudioMode by remember { mutableStateOf(false) }
+    var shareSheetRequest by remember { mutableStateOf<ShareSheetRequest?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -123,6 +171,9 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     }
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importCustomFont(uri)
+    }
+    val sharedPackagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importSharedPackageOrCard(uri)
     }
     val backupExportPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
@@ -149,7 +200,6 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     val readerBook = books.firstOrNull { it.id == readerBookId }
     val detailBook = books.firstOrNull { it.id == detailBookId }
 
-    // Keep reader chapter paragraphs synced when playback auto-advances chapter for the currently open book
     val isThisBookInPlayback = readerBook != null && playback.currentBook?.id == readerBook.id
     val effectiveChapterIdx = if (isThisBookInPlayback && (playback.isPlaying || playback.isServiceActive)) {
         playback.currentChapterIndex
@@ -167,6 +217,9 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
     when {
         readerBook != null -> {
             val effectiveChapters = if (isThisBookInPlayback && playback.chapters.isNotEmpty()) playback.chapters else activeBookChapters
+            val bookDedications = remember(dedications, readerBook.id) {
+                dedications.filter { it.bookId == readerBook.id }.sortedBy { it.orderIndex }
+            }
             BackHandler { viewModel.closeBookExperience() }
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -182,6 +235,7 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         isLoadingReader = isLoadingReader,
                         bookmarks = bookmarks,
                         customFonts = customFonts,
+                        dedications = bookDedications,
                         prefs = prefs,
                         playback = playback,
                         initialAudioMode = openInitialAudioMode,
@@ -232,6 +286,12 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         onPreviewVoice = { voiceName -> PlaybackCommandClient.previewVoice(activity, voiceName) },
                         onRefreshVoices = { PlaybackCommandClient.refreshVoices(activity) },
                         onSelectTtsEngine = { pkg -> PlaybackCommandClient.selectTtsEngine(activity, pkg) },
+                        onCacheCurrentChapter = {
+                            PlaybackCommandClient.cacheCurrentChapter(activity, readerBook.id, effectiveChapterIdx)
+                        },
+                        onRateBook = { r -> viewModel.rateBook(readerBook.id, r) },
+                        onMarkRatingPromptShown = { viewModel.markRatingPromptShown(readerBook.id) },
+                        onOpenShareBook = { shareSheetRequest = ShareSheetRequest(readerBook, dedicationOnly = false) },
                         onUpdatePrefs = { syncTts, transform -> viewModel.updatePreferences(syncTts, transform) },
                         onImportCustomFont = { fontPicker.launch(arrayOf("*/*")) },
                         onSaveHighlightOrNote = { chIdx, chTitle, sIdx, posMs, quote, note, color, pIdx, start, end, type ->
@@ -248,6 +308,9 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
             }
         }
         detailBook != null -> {
+            val bookDedications = remember(dedications, detailBook.id) {
+                dedications.filter { it.bookId == detailBook.id }.sortedBy { it.orderIndex }
+            }
             BackHandler { viewModel.closeBookDetail() }
             Scaffold(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -259,6 +322,7 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         chapters = detailChapters,
                         shelves = shelves,
                         memberships = memberships,
+                        dedications = bookDedications,
                         isParsing = isParsingDetail,
                         speechRate = prefs.speechRate,
                         onBack = { viewModel.closeBookDetail() },
@@ -277,7 +341,32 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         onToggleBookInShelf = { shelfId, add -> viewModel.toggleBookInShelf(detailBook.id, shelfId, add) },
                         onCreateShelf = { viewModel.createShelf(it) },
                         onDeleteBook = { viewModel.deleteBook(detailBook) },
-                        onUpdateMetadata = { t, a, d -> viewModel.updateBookMetadata(detailBook.id, t, a, d) }
+                        onUpdateMetadata = { t, a, d -> viewModel.updateBookMetadata(detailBook.id, t, a, d) },
+                        onRateBook = { r -> viewModel.rateBook(detailBook.id, r) },
+                        onOpenShareSheet = { dedOnly ->
+                            shareSheetRequest = ShareSheetRequest(detailBook, dedicationOnly = dedOnly)
+                        }
+                    )
+                }
+            }
+        }
+        showHistoryOverlay -> {
+            BackHandler { showHistoryOverlay = false }
+            Scaffold(
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                containerColor = palette.background
+            ) { innerPadding ->
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                    HistoryScreen(
+                        books = books,
+                        history = history,
+                        onResumeEntry = { book, chIdx, sIdx ->
+                            showHistoryOverlay = false
+                            openInitialAudioMode = true
+                            viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = true)
+                        },
+                        onClearHistory = { viewModel.clearHistory() },
+                        onBack = { showHistoryOverlay = false }
                     )
                 }
             }
@@ -306,8 +395,8 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                         NavigationBar(containerColor = palette.surface) {
                             val items = listOf(
                                 Triple(0, "Biblioteca", Icons.AutoMirrored.Rounded.LibraryBooks),
-                                Triple(1, "Buscar", Icons.Rounded.Search),
-                                Triple(2, "Historial", Icons.Rounded.History),
+                                Triple(1, "Explorar", Icons.Rounded.Search),
+                                Triple(2, "Comunidad", Icons.Rounded.AutoAwesome),
                                 Triple(3, "Ajustes", Icons.Rounded.Settings)
                             )
                             items.forEach { (idx, label, icon) ->
@@ -361,7 +450,11 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                             onCreateShelf = { viewModel.createShelf(it) },
                             onDeleteShelf = { viewModel.deleteShelf(it) },
                             onToggleBookInShelf = { bId, sId, add -> viewModel.toggleBookInShelf(bId, sId, add) },
-                            onQuickBackup = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) }
+                            onQuickBackup = { backupExportPicker.launch(viewModel.backupManager.defaultBackupFileName()) },
+                            onOpenHistory = { showHistoryOverlay = true },
+                            onShareDedicateBook = { bk ->
+                                shareSheetRequest = ShareSheetRequest(bk, dedicationOnly = false)
+                            }
                         )
                         1 -> SearchScreen(
                             books = books,
@@ -378,14 +471,29 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                                 viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = autoPlay)
                             }
                         )
-                        2 -> HistoryScreen(
+                        2 -> CommunityScreen(
                             books = books,
-                            history = history,
-                            onResumeEntry = { book, chIdx, sIdx ->
-                                openInitialAudioMode = true
-                                viewModel.openBookExperience(book.id, chIdx, sIdx, autoPlay = true)
+                            exchanges = communityExchanges,
+                            dedications = dedications,
+                            prefs = prefs,
+                            onUpdateReaderProfile = { alias, contact ->
+                                viewModel.updatePreferences(false) {
+                                    it.copy(readerAlias = alias, readerContact = contact)
+                                }
                             },
-                            onClearHistory = { viewModel.clearHistory() }
+                            onImportPackageOrCard = {
+                                sharedPackagePicker.launch(arrayOf("*/*"))
+                            },
+                            onImportCardText = { viewModel.importCommunityCardFromText(it) },
+                            onCreateExchange = { kind, title, author, format, rating, note, linkedId ->
+                                viewModel.createCommunityExchange(kind, title, author, format, rating, note, linkedId)
+                            },
+                            onToggleFulfilled = { id, done -> viewModel.toggleExchangeFulfilled(id, done) },
+                            onDeleteExchange = { id -> viewModel.deleteCommunityExchange(id) },
+                            onOpenShareForBook = { bk, recipient ->
+                                shareSheetRequest = ShareSheetRequest(bk, dedicationOnly = false, recipientPreset = recipient)
+                            },
+                            onOpenBookDetail = { id -> viewModel.openBookDetail(id) }
                         )
                         3 -> SettingsScreen(
                             prefs = prefs,
@@ -408,6 +516,107 @@ private fun AlexandrinaRoot(viewModel: MainViewModel, activity: MainActivity) {
                 }
             }
         }
+    }
+
+    // Global Reusable Ex Libris Dedication & 3-Mode Sharing Sheet
+    shareSheetRequest?.let { req ->
+        val hlCount = remember(bookmarks, req.book.id) { bookmarks.count { it.bookId == req.book.id } }
+        ShareDedicationSheet(
+            book = req.book,
+            defaultSenderAlias = prefs.readerAlias,
+            initialRecipient = req.recipientPreset,
+            highlightsCount = hlCount,
+            dedicationOnlyMode = req.dedicationOnly,
+            onDismiss = { shareSheetRequest = null },
+            onSaveDedicationOnly = { sender, recipient, message, rating ->
+                viewModel.saveLocalDedication(req.book.id, sender, recipient, message, rating)
+            },
+            onBuildBundle = { sender, recipient, message, rating, includeHl ->
+                viewModel.buildShareBundle(req.book, sender, recipient, message, rating, includeHl)
+            },
+            onError = { msg -> viewModel.showMessage(msg) }
+        )
+    }
+
+    // Editorial Ex Libris Gift Reveal Dialog upon importing a shared .alexbook package
+    giftReveal?.let { gift ->
+        val latest = gift.latestDedication
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissGiftReveal() },
+            title = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_alexandrina_seal),
+                        contentDescription = null,
+                        colorFilter = ColorFilter.tint(Color(0xFF9F1239)),
+                        modifier = Modifier.size(54.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "EX LIBRIS · LIBRO RECIBIDO",
+                        fontSize = 11.sp,
+                        letterSpacing = 1.4.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF9F1239)
+                    )
+                }
+            },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        gift.book.title,
+                        fontFamily = FontRegistry.LiterataFamily,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(gift.book.author, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                    if (gift.book.rating > 0) {
+                        TreeStageGraphic(stage = gift.book.rating, modifier = Modifier.size(34.dp))
+                    }
+                    if (latest != null) {
+                        Text(
+                            "De ${latest.senderAlias} para ${latest.recipientAlias}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF9F1239),
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            "«${latest.message}»",
+                            fontFamily = FontRegistry.LiterataFamily,
+                            fontStyle = FontStyle.Italic,
+                            fontSize = 15.sp,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    if (gift.dedicationsCount > 1 || gift.importedHighlights > 0) {
+                        Text(
+                            buildString {
+                                if (gift.dedicationsCount > 1) append("Cadena Ex Libris: ${gift.dedicationsCount} lectores")
+                                if (gift.dedicationsCount > 1 && gift.importedHighlights > 0) append(" · ")
+                                if (gift.importedHighlights > 0) append("${gift.importedHighlights} notas incluidas")
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = gift.book.id
+                    viewModel.dismissGiftReveal()
+                    viewModel.openBookDetail(id)
+                }) { Text("Abrir libro") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissGiftReveal() }) { Text("Guardar en biblioteca") }
+            }
+        )
     }
 
     pendingBackupPromptUri?.let { treeUri ->

@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
@@ -79,7 +80,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         private const val AUDIO_CHUNK_SAMPLES = 2048
 
         private const val PKG_GOOGLE_TTS = "com.google.android.tts"
-        private const val PKG_SHERPA_TTS = "org.woheller69.ttsengine"
         private const val PKG_RHVOICE = "com.github.olga_yakovleva.rhvoice.android"
         private const val PKG_SAMSUNG_TTS = "com.samsung.SMT"
     }
@@ -113,6 +113,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     private var speakJob: Job? = null
     private var prefetchJob: Job? = null
     private var previewJob: Job? = null
+    private var chapterDownloadJob: Job? = null
 
     private val utteranceToken = AtomicLong(0L)
     private var advanceJob: Job? = null
@@ -169,6 +170,26 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun currentSoundConfig(): SoundEnhancerConfig {
+        val p = currentPrefs
+        return SoundEnhancerConfig(
+            preset = p.voiceTimbrePreset,
+            warmth = p.soundWarmth,
+            antiMetallic = p.soundAntiMetallic,
+            roomAmbience = p.soundRoomAmbience
+        )
+    }
+
+    private fun activeNetworkVoiceKey(): String {
+        val chosen = currentPrefs.ttsVoiceName
+        return if (OnlineNeuralTtsClient.isNetworkVoiceId(chosen)) chosen else OnlineNeuralTtsClient.DEFAULT_NETWORK_VOICE
+    }
+
+    @Suppress("DEPRECATION")
+    private fun networkSynthBundle(): Bundle = Bundle().apply {
+        putString(TextToSpeech.Engine.KEY_FEATURE_NETWORK_SYNTHESIS, "true")
+    }
+
     override fun onCreate() {
         super.onCreate()
         db = AlexandrinaDatabase.getInstance(applicationContext)
@@ -178,7 +199,8 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         ttsSynthDir = File(cacheDir, "tts_buf").apply { mkdirs() }
 
-        PlaybackStateHolder.update { it.copy(isServiceActive = true) }
+        val onlineNow = OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+        PlaybackStateHolder.update { it.copy(isServiceActive = true, isOnline = onlineNow) }
 
         createNotificationChannel()
         initMediaSession()
@@ -190,21 +212,25 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             initTts(initial.ttsEnginePackage)
 
             prefsRepo.preferencesFlow.collect { prefs ->
-                val prevVoice = currentPrefs.ttsVoiceName
-                val prevDialogue = currentPrefs.ttsDialogueVoiceName
-                val prevPreset = currentPrefs.voiceTimbrePreset
-                val prevMode = currentPrefs.prosodyMode
+                val prev = currentPrefs
                 currentPrefs = prefs
-                if (prevVoice != prefs.ttsVoiceName) {
+                if (prev.ttsVoiceName != prefs.ttsVoiceName) {
                     cachedVoiceName = null
                     cachedVoice = null
                 }
-                if (prevVoice != prefs.ttsVoiceName ||
-                    prevDialogue != prefs.ttsDialogueVoiceName ||
-                    prevPreset != prefs.voiceTimbrePreset ||
-                    prevMode != prefs.prosodyMode
+                if (prev.ttsVoiceName != prefs.ttsVoiceName ||
+                    prev.ttsDialogueVoiceName != prefs.ttsDialogueVoiceName ||
+                    prev.voiceTimbrePreset != prefs.voiceTimbrePreset ||
+                    prev.soundWarmth != prefs.soundWarmth ||
+                    prev.soundAntiMetallic != prefs.soundAntiMetallic ||
+                    prev.soundRoomAmbience != prefs.soundRoomAmbience ||
+                    prev.useNetworkVoices != prefs.useNetworkVoices ||
+                    prev.cloudTtsProvider != prefs.cloudTtsProvider ||
+                    prev.cloudTtsApiKey != prefs.cloudTtsApiKey ||
+                    prev.prosodyMode != prefs.prosodyMode
                 ) {
                     prefetchedSentence = null
+                    updateChapterCacheFlag()
                 }
                 exoPlayer?.playbackParameters = PlaybackParameters(prefs.speechRate, prefs.speechPitch)
             }
@@ -220,7 +246,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun friendlyEngineLabel(pkg: String, rawLabel: String?): String {
         return when (pkg) {
-            PKG_SHERPA_TTS -> "SherpaTTS (Piper Neural)"
             PKG_GOOGLE_TTS -> "Servicios de voz de Google"
             PKG_RHVOICE -> "RHVoice"
             PKG_SAMSUNG_TTS -> "Samsung TTS"
@@ -243,20 +268,19 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         for (ri in resolveInfos) {
             val pkg = ri.serviceInfo?.packageName ?: continue
             val rawLbl = runCatching { ri.loadLabel(packageManager)?.toString() }.getOrNull()
-            val recommended = pkg == PKG_SHERPA_TTS || pkg == PKG_GOOGLE_TTS
+            val recommended = pkg == PKG_GOOGLE_TTS
             seen[pkg] = TtsEngineOption(pkg, friendlyEngineLabel(pkg, rawLbl), recommended)
         }
         runCatching {
             tts?.engines?.forEach { info ->
                 if (!seen.containsKey(info.name)) {
-                    val recommended = info.name == PKG_SHERPA_TTS || info.name == PKG_GOOGLE_TTS
+                    val recommended = info.name == PKG_GOOGLE_TTS
                     seen[info.name] = TtsEngineOption(info.name, friendlyEngineLabel(info.name, info.label), recommended)
                 }
             }
         }
         return seen.values.sortedWith(
-            compareByDescending<TtsEngineOption> { it.packageName == PKG_SHERPA_TTS }
-                .thenByDescending { it.packageName == PKG_GOOGLE_TTS }
+            compareByDescending<TtsEngineOption> { it.packageName == PKG_GOOGLE_TTS }
                 .thenByDescending { it.isRecommended }
                 .thenBy { it.label }
         )
@@ -286,8 +310,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 }.getOrDefault("")
                 val lowerDefault = defaultPkg.lowercase(Locale.ROOT)
                 when {
-                    engines.any { it.packageName == PKG_SHERPA_TTS } &&
-                        (lowerDefault.contains("espeak") || lowerDefault.contains("pico")) -> PKG_SHERPA_TTS
                     engines.any { it.packageName == PKG_GOOGLE_TTS } &&
                         (lowerDefault.contains("espeak") || lowerDefault.contains("pico")) -> PKG_GOOGLE_TTS
                     else -> defaultPkg
@@ -385,44 +407,52 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun refreshDeviceVoicesAsync(onDone: (() -> Unit)? = null) {
-        val engine = tts ?: run {
-            onDone?.invoke()
-            return
-        }
+        val engine = tts
         serviceScope.launch {
+            val online = OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
             val (spanishRaw, friendly) = withContext(Dispatchers.Default) {
-                val rawVoices = runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+                val rawVoices = if (engine != null) {
+                    runCatching { engine.voices?.toList().orEmpty() }.getOrDefault(emptyList())
+                } else emptyList()
                 val spanishOnly = rawVoices.filter { SpeechProsodyEngine.isSpanishVoice(it) }
                     .sortedWith(
                         compareByDescending<Voice> { SpeechProsodyEngine.qualityScore(it) }
                             .thenBy { SpeechProsodyEngine.regionLabel(it.locale ?: Locale("es")) }
                             .thenBy { it.name }
                     )
-                val friendlyList = SpeechProsodyEngine.buildFriendlySpanishVoiceList(rawVoices)
-                spanishOnly to friendlyList
+                val deviceFriendly = SpeechProsodyEngine.buildFriendlySpanishVoiceList(rawVoices)
+                val combined = OnlineNeuralTtsClient.CURATED_NETWORK_VOICES + deviceFriendly
+                spanishOnly to combined
             }
             cachedSpanishVoices = spanishRaw
             cachedVoiceName = null
             cachedVoice = null
             prefetchedSentence = null
-            PlaybackStateHolder.update { it.copy(availableVoices = friendly) }
+            PlaybackStateHolder.update {
+                it.copy(availableVoices = friendly, isOnline = online)
+            }
+            updateChapterCacheFlag()
             onDone?.invoke()
         }
     }
 
-    private fun getCachedSpanishVoice(preferredName: String): Voice? {
-        if (preferredName == cachedVoiceName && cachedVoice != null) {
+    private fun getCachedSpanishVoice(preferredName: String, preferNetwork: Boolean = false): Voice? {
+        val key = "$preferredName|$preferNetwork"
+        if (key == cachedVoiceName && cachedVoice != null) {
             return cachedVoice
         }
         val list = cachedSpanishVoices
         if (list.isEmpty()) return null
-        val chosen = if (preferredName.isNotBlank()) {
+        val chosen = if (preferredName.isNotBlank() && !OnlineNeuralTtsClient.isNetworkVoiceId(preferredName)) {
             list.firstOrNull { it.name == preferredName }
         } else {
             null
-        } ?: list.firstOrNull { !it.isNetworkConnectionRequired }
-            ?: list.firstOrNull()
-        cachedVoiceName = preferredName
+        } ?: if (preferNetwork) {
+            list.firstOrNull { it.isNetworkConnectionRequired } ?: list.firstOrNull()
+        } else {
+            list.firstOrNull { !it.isNetworkConnectionRequired } ?: list.firstOrNull()
+        }
+        cachedVoiceName = key
         cachedVoice = chosen
         return chosen
     }
@@ -431,6 +461,24 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         val dlgName = currentPrefs.ttsDialogueVoiceName
         if (!currentPrefs.dialogueVoiceStyle || dlgName.isBlank()) return narratorVoice
         return cachedSpanishVoices.firstOrNull { it.name == dlgName } ?: narratorVoice
+    }
+
+    private fun updateChapterCacheFlag() {
+        val book = currentBook ?: run {
+            PlaybackStateHolder.update { it.copy(isCurrentChapterCached = false) }
+            return
+        }
+        if (book.format == "AUDIO" || currentSpans.isEmpty()) {
+            PlaybackStateHolder.update { it.copy(isCurrentChapterCached = false) }
+            return
+        }
+        val voiceKey = activeNetworkVoiceKey()
+        val chIdx = currentChapterIdx
+        val total = currentSpans.size
+        serviceScope.launch(Dispatchers.IO) {
+            val cached = ChapterAudioCache.isChapterFullyCached(applicationContext, book.id, chIdx, voiceKey, total)
+            PlaybackStateHolder.update { it.copy(isCurrentChapterCached = cached) }
+        }
     }
 
     private fun initMediaSession() {
@@ -536,7 +584,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             PlaybackCommandClient.ACTION_PREVIEW_VOICE -> {
                 idleShutdownJob?.cancel()
                 val voiceName = intent.getStringExtra(PlaybackCommandClient.EXTRA_VOICE_NAME).orEmpty()
-                if (ttsReady && cachedSpanishVoices.isNotEmpty()) {
+                if (OnlineNeuralTtsClient.isNetworkVoiceId(voiceName) || ttsReady) {
                     previewVoice(voiceName)
                 } else {
                     pendingPreviewVoiceName = voiceName
@@ -562,14 +610,25 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                 cachedVoiceName = null
                 cachedVoice = null
                 prefetchedSentence = null
+                updateChapterCacheFlag()
                 if (isPlaying && currentBook?.format != "AUDIO") {
                     speakCurrentSentence()
                 }
             }
             PlaybackCommandClient.ACTION_REFRESH_VOICES -> {
                 val refreshed = discoverInstalledEngines()
-                PlaybackStateHolder.update { it.copy(availableEngines = refreshed, activeEnginePackage = activeEnginePkg) }
-                if (ttsReady) refreshDeviceVoicesAsync()
+                val online = OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+                PlaybackStateHolder.update {
+                    it.copy(availableEngines = refreshed, activeEnginePackage = activeEnginePkg, isOnline = online)
+                }
+                refreshDeviceVoicesAsync()
+            }
+            PlaybackCommandClient.ACTION_CACHE_CURRENT_CHAPTER -> {
+                val bookId = intent.getStringExtra(PlaybackCommandClient.EXTRA_BOOK_ID) ?: currentBook?.id
+                val chIdx = intent.getIntExtra(PlaybackCommandClient.EXTRA_CHAPTER_INDEX, currentChapterIdx)
+                if (bookId != null) {
+                    startChapterAudioDownload(bookId, chIdx)
+                }
             }
             PlaybackCommandClient.ACTION_STOP -> stopAndClear()
         }
@@ -781,11 +840,12 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             SentenceSegmenter.buildChapterSpans(paragraphs)
         }
         prefetchedSentence = null
+        updateChapterCacheFlag()
     }
 
     private fun sentenceCacheKey(bookId: String, chIdx: Int, sentIdx: Int): String {
         val p = currentPrefs
-        return "$bookId:$chIdx:$sentIdx:${p.ttsVoiceName}:${p.ttsDialogueVoiceName}:${p.speechRate}:${p.speechPitch}:${p.prosodyMode}:${p.voiceTimbrePreset}:${p.paragraphPauseMs}:${p.dialogueVoiceStyle}:$activeEnginePkg"
+        return "$bookId:$chIdx:$sentIdx:${p.ttsVoiceName}:${p.ttsDialogueVoiceName}:${p.speechRate}:${p.speechPitch}:${p.prosodyMode}:${p.voiceTimbrePreset}:${p.soundWarmth}:${p.soundAntiMetallic}:${p.soundRoomAmbience}:${p.useNetworkVoices}:${p.cloudTtsProvider}:${p.paragraphPauseMs}:${p.dialogueVoiceStyle}:$activeEnginePkg"
     }
 
     private fun resumePlayback() {
@@ -804,7 +864,8 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             exoPlayer?.playbackParameters = PlaybackParameters(currentPrefs.speechRate, currentPrefs.speechPitch)
             exoPlayer?.play()
         } else {
-            if (!ttsReady) {
+            val onlineOrCached = currentPrefs.useNetworkVoices && OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+            if (!ttsReady && !onlineOrCached) {
                 pendingAutoPlayAfterTts = true
                 emitState(statusMessage = "Iniciando motor de voz…")
             } else {
@@ -844,7 +905,11 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         emitState(isLoading = false)
         updateNotificationAndSession(forceNotification = false)
 
-        if (currentPrefs.voiceTimbrePreset.equals("DIRECT", ignoreCase = true) || !ttsReady) {
+        val tryNetwork = currentPrefs.useNetworkVoices &&
+            (OnlineNeuralTtsClient.isNetworkAvailable(applicationContext) ||
+                ChapterAudioCache.hasSentence(applicationContext, book.id, currentChapterIdx, activeNetworkVoiceKey(), currentSentenceIdx))
+
+        if (currentPrefs.voiceTimbrePreset.equals("DIRECT", ignoreCase = true) && !tryNetwork) {
             speakCurrentSentenceDirect(token)
             return
         }
@@ -862,7 +927,6 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             if (token != utteranceToken.get() || !isPlaying) return@launch
 
             if (buffer == null) {
-                // Seamless direct fallback so playback never stalls on any device engine
                 speakCurrentSentenceDirect(token)
                 return@launch
             }
@@ -897,7 +961,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     private fun speakCurrentSentenceDirect(token: Long) {
         val engine = tts ?: return
-        if (currentSpans.isEmpty()) return
+        if (!ttsReady || currentSpans.isEmpty()) return
         val span = currentSpans[currentSentenceIdx.coerceIn(0, currentSpans.lastIndex)]
         val prevSpan = currentSpans.getOrNull(currentSentenceIdx - 1)
         val nextSpan = currentSpans.getOrNull(currentSentenceIdx + 1)
@@ -917,14 +981,26 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         lastPlannedPauseMs = plan.totalPostPauseMs
         val uttId = "$token:${currentChapterIdx}:${currentSentenceIdx}"
 
-        val voice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
+        val onlineAndWanted = currentPrefs.useNetworkVoices && OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+        val voice = getCachedSpanishVoice(currentPrefs.ttsVoiceName, preferNetwork = onlineAndWanted)
         if (voice != null) runCatching { engine.voice = voice }
         else runCatching { engine.language = Locale("es", "ES") }
+
+        PlaybackStateHolder.update {
+            it.copy(
+                isOnline = onlineAndWanted,
+                usingNetworkVoice = onlineAndWanted && (voice?.isNetworkConnectionRequired == true)
+            )
+        }
+
+        val params = if (onlineAndWanted) {
+            networkSynthBundle()
+        } else null
 
         engine.setSpeechRate(firstClause?.rate ?: currentPrefs.speechRate)
         engine.setPitch(firstClause?.pitch ?: currentPrefs.speechPitch)
         val spoken = plan.clauses.joinToString(" ") { it.spokenText }.ifBlank { span.text }
-        engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, uttId)
+        engine.speak(spoken, TextToSpeech.QUEUE_FLUSH, params, uttId)
     }
 
     private suspend fun synthesizeSentenceMastered(
@@ -932,8 +1008,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         tokenSnapshot: Long,
         isPrefetch: Boolean = false
     ): PcmAudioBuffer? {
-        val engine = tts ?: return null
-        if (!ttsReady) return null
+        val book = currentBook
         val span = currentSpans.getOrNull(sentenceIdx) ?: return null
         val prevSpan = currentSpans.getOrNull(sentenceIdx - 1)
         val nextSpan = currentSpans.getOrNull(sentenceIdx + 1)
@@ -951,9 +1026,70 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
             dialogueVoiceStyle = currentPrefs.dialogueVoiceStyle
         )
         lastPlannedPauseMs = plan.totalPostPauseMs
+        val soundCfg = currentSoundConfig()
+        val voiceKey = activeNetworkVoiceKey()
+        val online = OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+        val wantNetwork = currentPrefs.useNetworkVoices &&
+            (OnlineNeuralTtsClient.isNetworkVoiceId(currentPrefs.ttsVoiceName) ||
+                currentPrefs.ttsVoiceName.isBlank() ||
+                currentPrefs.cloudTtsApiKey.isNotBlank())
 
-        val narratorVoice = getCachedSpanishVoice(currentPrefs.ttsVoiceName)
+        // 1. Offline-first check: cached neural chapter audio (zero network, instant playback!)
+        if (book != null) {
+            val cachedPcm = withContext(Dispatchers.IO) {
+                ChapterAudioCache.getCachedPcm(applicationContext, book.id, currentChapterIdx, voiceKey, sentenceIdx)
+            }
+            if (cachedPcm != null) {
+                if (!isPrefetch) {
+                    PlaybackStateHolder.update { it.copy(isOnline = online, usingNetworkVoice = true) }
+                }
+                return withContext(Dispatchers.Default) {
+                    TtsAudioMaster.masterClause(cachedPcm, soundCfg, plan.totalPostPauseMs)
+                }
+            }
+        }
+
+        // 2. Online neural synthesis (zero-account Edge Neural or optional Cloud API)
+        if (wantNetwork && online) {
+            val cleanText = plan.clauses.joinToString(" ") { it.spokenText }.ifBlank { span.text }
+            val netAudio = OnlineNeuralTtsClient.synthesizeSentence(
+                context = applicationContext,
+                text = cleanText,
+                voiceName = voiceKey,
+                rate = currentPrefs.speechRate,
+                pitch = currentPrefs.speechPitch,
+                cloudProvider = currentPrefs.cloudTtsProvider,
+                cloudApiKey = currentPrefs.cloudTtsApiKey,
+                timeoutMs = 6_500L
+            )
+            if (netAudio != null) {
+                if (book != null) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        ChapterAudioCache.putCachedBytes(
+                            applicationContext, book.id, currentChapterIdx, voiceKey,
+                            sentenceIdx, netAudio.bytes, netAudio.extension
+                        )
+                    }
+                }
+                if (!isPrefetch) {
+                    PlaybackStateHolder.update { it.copy(isOnline = true, usingNetworkVoice = true) }
+                }
+                return withContext(Dispatchers.Default) {
+                    TtsAudioMaster.masterClause(netAudio.pcm, soundCfg, plan.totalPostPauseMs)
+                }
+            }
+        }
+
+        // 3. Fallback to Android TTS (prefers system network voice if online & enabled, else local offline)
+        val engine = tts ?: return null
+        if (!ttsReady) return null
+        val useSysNetwork = currentPrefs.useNetworkVoices && online
+        val narratorVoice = getCachedSpanishVoice(currentPrefs.ttsVoiceName, preferNetwork = useSysNetwork)
         val dialogueVoice = getDialogueVoiceOrFallback(narratorVoice)
+        val usingNet = useSysNetwork && (narratorVoice?.isNetworkConnectionRequired == true)
+        if (!isPrefetch) {
+            PlaybackStateHolder.update { it.copy(isOnline = online, usingNetworkVoice = usingNet) }
+        }
         val masteredParts = mutableListOf<PcmAudioBuffer>()
 
         return ttsSynthMutex.withLock {
@@ -966,8 +1102,9 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                     voice = chosenVoice,
                     rate = clause.rate,
                     pitch = clause.pitch,
-                    preset = currentPrefs.voiceTimbrePreset,
-                    postSilenceMs = clause.postPauseMs
+                    soundConfig = soundCfg,
+                    postSilenceMs = clause.postPauseMs,
+                    requestNetwork = useSysNetwork
                 ) ?: return@withLock null
                 masteredParts.add(buf)
             }
@@ -983,8 +1120,9 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         voice: Voice?,
         rate: Float,
         pitch: Float,
-        preset: String,
-        postSilenceMs: Long
+        soundConfig: SoundEnhancerConfig,
+        postSilenceMs: Long,
+        requestNetwork: Boolean = false
     ): PcmAudioBuffer? {
         if (text.isBlank()) return null
         val slot = (synthSlotCounter.incrementAndGet() and 3)
@@ -994,11 +1132,15 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         val deferred = CompletableDeferred<Boolean>()
         pendingSynths[synthId] = deferred
 
+        val params = if (requestNetwork) {
+            networkSynthBundle()
+        } else null
+
         val started = runCatching {
             if (voice != null) engine.voice = voice else engine.language = Locale("es", "ES")
             engine.setSpeechRate(rate)
             engine.setPitch(pitch)
-            engine.synthesizeToFile(text, null, file, synthId) == TextToSpeech.SUCCESS
+            engine.synthesizeToFile(text, params, file, synthId) == TextToSpeech.SUCCESS
         }.getOrDefault(false)
 
         if (!started) {
@@ -1016,7 +1158,67 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
         return withContext(Dispatchers.Default) {
             val decoded = TtsAudioMaster.decodeWavFile(file)
             runCatching { file.delete() }
-            decoded?.let { TtsAudioMaster.masterClause(it, preset, postSilenceMs) }
+            decoded?.let { TtsAudioMaster.masterClause(it, soundConfig, postSilenceMs) }
+        }
+    }
+
+    private fun startChapterAudioDownload(bookId: String, chapterIdx: Int) {
+        if (!OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)) {
+            PlaybackStateHolder.update {
+                it.copy(isOnline = false, statusMessage = "Conéctate a internet o Wi-Fi para descargar este capítulo.")
+            }
+            return
+        }
+        chapterDownloadJob?.cancel()
+        val voiceKey = activeNetworkVoiceKey()
+        chapterDownloadJob = serviceScope.launch(Dispatchers.IO) {
+            val paragraphs = ChapterTextStore.readChapterParagraphs(applicationContext, db, bookId, chapterIdx)
+            val spans = SentenceSegmenter.buildChapterSpans(paragraphs)
+            if (spans.isEmpty()) {
+                PlaybackStateHolder.update {
+                    it.copy(isDownloadingChapterAudio = false, statusMessage = "No hay texto para descargar en este capítulo.")
+                }
+                return@launch
+            }
+            PlaybackStateHolder.update {
+                it.copy(isDownloadingChapterAudio = true, chapterDownloadProgress = 0f, isOnline = true)
+            }
+            var saved = 0
+            for (i in spans.indices) {
+                if (ChapterAudioCache.hasSentence(applicationContext, bookId, chapterIdx, voiceKey, i)) {
+                    saved++
+                } else {
+                    val res = OnlineNeuralTtsClient.synthesizeSentence(
+                        context = applicationContext,
+                        text = SpeechProsodyEngine.normalizeForSpeech(spans[i].text),
+                        voiceName = voiceKey,
+                        rate = currentPrefs.speechRate,
+                        pitch = currentPrefs.speechPitch,
+                        cloudProvider = currentPrefs.cloudTtsProvider,
+                        cloudApiKey = currentPrefs.cloudTtsApiKey,
+                        timeoutMs = 8_000L
+                    )
+                    if (res != null) {
+                        ChapterAudioCache.putCachedBytes(
+                            applicationContext, bookId, chapterIdx, voiceKey, i, res.bytes, res.extension
+                        )
+                        saved++
+                    }
+                }
+                PlaybackStateHolder.update {
+                    it.copy(chapterDownloadProgress = (i + 1).toFloat() / spans.size.toFloat())
+                }
+            }
+            ChapterAudioCache.enforceLruLimit(applicationContext)
+            val complete = saved >= spans.size
+            PlaybackStateHolder.update {
+                it.copy(
+                    isDownloadingChapterAudio = false,
+                    chapterDownloadProgress = if (complete) 1f else (saved.toFloat() / spans.size.toFloat()),
+                    isCurrentChapterCached = if (currentBook?.id == bookId && currentChapterIdx == chapterIdx) complete else it.isCurrentChapterCached,
+                    statusMessage = if (complete) "Capítulo descargado para escuchar offline." else "Se guardaron $saved de ${spans.size} frases."
+                )
+            }
         }
     }
 
@@ -1343,10 +1545,48 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun previewVoice(voiceName: String) {
+        val sampleText = "—No hace falta correr —dijo Elena con calma—. ¿Qué te parece cómo suena esta voz en Alexandrina?"
+        val soundCfg = currentSoundConfig()
+        val tryOnline = currentPrefs.useNetworkVoices &&
+            OnlineNeuralTtsClient.isNetworkAvailable(applicationContext) &&
+            (OnlineNeuralTtsClient.isNetworkVoiceId(voiceName) || currentPrefs.cloudTtsApiKey.isNotBlank())
+
+        if (!isPlaying && tryOnline) {
+            previewJob?.cancel()
+            val token = utteranceToken.incrementAndGet()
+            previewJob = serviceScope.launch {
+                val netAudio = OnlineNeuralTtsClient.synthesizeSentence(
+                    context = applicationContext,
+                    text = SpeechProsodyEngine.normalizeForSpeech(sampleText),
+                    voiceName = if (OnlineNeuralTtsClient.isNetworkVoiceId(voiceName)) voiceName else activeNetworkVoiceKey(),
+                    rate = currentPrefs.speechRate,
+                    pitch = currentPrefs.speechPitch,
+                    cloudProvider = currentPrefs.cloudTtsProvider,
+                    cloudApiKey = currentPrefs.cloudTtsApiKey,
+                    timeoutMs = 6_000L
+                )
+                if (netAudio != null && token == utteranceToken.get()) {
+                    val mastered = withContext(Dispatchers.Default) {
+                        TtsAudioMaster.masterClause(netAudio.pcm, soundCfg, 180L)
+                    }
+                    withContext(Dispatchers.IO) { playPcmBufferInterruptible(mastered, token) }
+                    if (!isPlaying) scheduleIdleShutdown()
+                    return@launch
+                }
+                if (token == utteranceToken.get()) {
+                    previewLocalTts(voiceName, sampleText, soundCfg)
+                }
+            }
+            return
+        }
+        previewLocalTts(voiceName, sampleText, soundCfg)
+    }
+
+    private fun previewLocalTts(voiceName: String, sampleText: String, soundCfg: SoundEnhancerConfig) {
         if (!ttsReady) return
         val engine = tts ?: return
-        val sampleText = "—No hace falta correr —dijo Elena con calma—. ¿Qué te parece cómo suena esta voz en Alexandrina?"
-        val voice = getCachedSpanishVoice(voiceName)
+        val online = currentPrefs.useNetworkVoices && OnlineNeuralTtsClient.isNetworkAvailable(applicationContext)
+        val voice = getCachedSpanishVoice(voiceName, preferNetwork = online)
 
         if (!currentPrefs.voiceTimbrePreset.equals("DIRECT", ignoreCase = true) && !isPlaying) {
             previewJob?.cancel()
@@ -1376,8 +1616,9 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
                             voice = v,
                             rate = cl.rate,
                             pitch = cl.pitch,
-                            preset = currentPrefs.voiceTimbrePreset,
-                            postSilenceMs = cl.postPauseMs
+                            soundConfig = soundCfg,
+                            postSilenceMs = cl.postPauseMs,
+                            requestNetwork = online
                         ) ?: return@withLock null
                         parts.add(buf)
                     }
@@ -1694,6 +1935,7 @@ class AlexandrinaPlaybackService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         isPlaying = false
+        chapterDownloadJob?.cancel()
         stopTtsAudioJobs()
         audioTickerJob?.cancel()
         sleepTickerJob?.cancel()

@@ -13,11 +13,13 @@ import com.alexandrina.app.backup.BackupManager
 import com.alexandrina.app.data.ChapterTextStore
 import com.alexandrina.app.data.FolderScanner
 import com.alexandrina.app.data.db.AlexandrinaDatabase
+import com.alexandrina.app.data.db.BookDedicationEntity
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.BookShelfCrossRef
 import com.alexandrina.app.data.db.BookmarkEntity
 import com.alexandrina.app.data.db.ChapterEntity
 import com.alexandrina.app.data.db.ChapterSummaryRow
+import com.alexandrina.app.data.db.CommunityExchangeEntity
 import com.alexandrina.app.data.db.CustomFontEntity
 import com.alexandrina.app.data.db.ListeningHistoryEntity
 import com.alexandrina.app.data.db.ShelfEntity
@@ -26,8 +28,12 @@ import com.alexandrina.app.data.prefs.AppPreferencesRepository
 import com.alexandrina.app.parsers.BookImportEngine
 import com.alexandrina.app.parsers.SampleBookGenerator
 import com.alexandrina.app.parsers.SentenceSegmenter
+import com.alexandrina.app.service.ChapterAudioCache
 import com.alexandrina.app.service.PlaybackCommandClient
 import com.alexandrina.app.service.PlaybackStateHolder
+import com.alexandrina.app.sharing.BookShareManager
+import com.alexandrina.app.sharing.SharedBookBundle
+import com.alexandrina.app.sharing.SharedImportResult
 import com.alexandrina.app.ui.theme.FontRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,6 +103,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val customFonts: StateFlow<List<CustomFontEntity>> = db.customFontDao().observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val dedications: StateFlow<List<BookDedicationEntity>> = db.dedicationDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val communityExchanges: StateFlow<List<CommunityExchangeEntity>> = db.communityExchangeDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _giftRevealState = MutableStateFlow<SharedImportResult.BookImported?>(null)
+    val giftRevealState: StateFlow<SharedImportResult.BookImported?> = _giftRevealState.asStateFlow()
 
     val playbackState = PlaybackStateHolder.state
 
@@ -535,6 +550,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             withContext(Dispatchers.IO) {
                 book.coverPath?.let { runCatching { File(it).delete() } }
                 ChapterTextStore.deleteBookChapters(app, book.id)
+                ChapterAudioCache.clearBookCache(app, book.id)
                 db.bookDao().deleteById(book.id)
             }
             refreshAllChaptersCache()
@@ -842,6 +858,163 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _textSearchHits.value = hits
             _isSearchingText.value = false
+        }
+    }
+
+    fun dismissGiftReveal() {
+        _giftRevealState.value = null
+    }
+
+    fun rateBook(bookId: String, rating: Int) {
+        val clamped = rating.coerceIn(0, 5)
+        viewModelScope.launch(Dispatchers.IO) {
+            db.bookDao().updateRating(bookId, clamped)
+            backupManager.autoBackupToFolderIfEnabled()
+        }
+    }
+
+    fun markRatingPromptShown(bookId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.bookDao().markRatingPromptShown(bookId)
+        }
+    }
+
+    fun saveLocalDedication(
+        bookId: String,
+        senderAlias: String,
+        recipientAlias: String,
+        message: String,
+        treeRating: Int
+    ) {
+        val cleanMsg = message.trim()
+        if (cleanMsg.isEmpty()) {
+            showMessage("Escribe una dedicatoria antes de guardar.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val existing = db.dedicationDao().getForBook(bookId)
+            val nextOrder = (existing.maxOfOrNull { it.orderIndex } ?: -1) + 1
+            val entity = BookDedicationEntity(
+                id = UUID.randomUUID().toString(),
+                bookId = bookId,
+                senderAlias = senderAlias.trim().ifBlank { preferences.value.readerAlias.ifBlank { "Un lector" } },
+                recipientAlias = recipientAlias.trim().ifBlank { "Quien lea esto" },
+                message = cleanMsg,
+                treeRating = treeRating.coerceIn(0, 5),
+                createdAt = System.currentTimeMillis(),
+                orderIndex = nextOrder
+            )
+            db.dedicationDao().upsert(entity)
+            if (treeRating in 1..5) db.bookDao().updateRating(bookId, treeRating)
+            backupManager.autoBackupToFolderIfEnabled()
+        }
+        showMessage("Dedicatoria Ex Libris guardada.")
+    }
+
+    suspend fun buildShareBundle(
+        book: BookEntity,
+        senderAlias: String,
+        recipientAlias: String,
+        message: String,
+        treeRating: Int,
+        includeHighlights: Boolean
+    ): SharedBookBundle? {
+        return runCatching {
+            val cleanSender = senderAlias.trim().ifBlank { preferences.value.readerAlias.ifBlank { "Un lector" } }
+            if (senderAlias.isNotBlank() && preferences.value.readerAlias.isBlank()) {
+                prefsRepo.update { it.copy(readerAlias = senderAlias.trim()) }
+            }
+            if (treeRating in 1..5 && book.rating == 0) {
+                db.bookDao().updateRating(book.id, treeRating)
+            }
+            BookShareManager.createSharedBookBundle(
+                context = app,
+                db = db,
+                book = book,
+                senderAlias = cleanSender,
+                recipientAlias = recipientAlias,
+                message = message,
+                treeRating = treeRating,
+                includeHighlights = includeHighlights,
+                saveDedicationLocally = true
+            )
+        }.onFailure { err ->
+            showMessage("No se pudo preparar el libro para compartir: ${err.message ?: "error"}")
+        }.getOrNull()
+    }
+
+    fun importSharedPackageOrCard(uri: Uri) {
+        viewModelScope.launch {
+            showMessage("Abriendo archivo recibido…")
+            when (val res = BookShareManager.importAlexBookOrCardUri(app, db, uri)) {
+                is SharedImportResult.BookImported -> {
+                    refreshAllChaptersCache()
+                    _giftRevealState.value = res
+                }
+                is SharedImportResult.CardImported -> {
+                    showMessage("Ficha recibida añadida a Comunidad: «${res.card.bookTitle}».")
+                }
+                is SharedImportResult.Failed -> {
+                    showMessage(res.reason)
+                }
+            }
+        }
+    }
+
+    fun importCommunityCardFromText(text: String) {
+        val card = BookShareManager.decodeCommunityCardText(text)
+        if (card == null) {
+            showMessage("No se reconoció un código ALEXCARD válido.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            db.communityExchangeDao().upsert(card)
+        }
+        showMessage("Ficha añadida a Comunidad: «${card.bookTitle}».")
+    }
+
+    fun createCommunityExchange(
+        kind: String,
+        title: String,
+        author: String,
+        format: String,
+        rating: Int,
+        note: String,
+        linkedBookId: String?
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val prefs = prefsRepo.current()
+            val entity = CommunityExchangeEntity(
+                id = UUID.randomUUID().toString(),
+                kind = if (kind == "OFFER") "OFFER" else "REQUEST",
+                bookTitle = cleanTitle,
+                bookAuthor = author.trim(),
+                preferredFormat = format.trim().ifBlank { "EPUB" },
+                treeRating = rating.coerceIn(0, 5),
+                offerOrSeekNote = note.trim(),
+                readerAlias = prefs.readerAlias.ifBlank { "Lector" },
+                contactInfo = prefs.readerContact,
+                linkedBookId = linkedBookId,
+                isMine = true,
+                isFulfilled = false,
+                createdAt = System.currentTimeMillis()
+            )
+            db.communityExchangeDao().upsert(entity)
+        }
+        showMessage("Ficha publicada en tu tablero de Comunidad.")
+    }
+
+    fun toggleExchangeFulfilled(id: String, done: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.communityExchangeDao().setFulfilled(id, done)
+        }
+    }
+
+    fun deleteCommunityExchange(id: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            db.communityExchangeDao().deleteById(id)
         }
     }
 

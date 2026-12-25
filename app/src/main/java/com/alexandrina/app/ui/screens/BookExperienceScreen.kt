@@ -1,7 +1,7 @@
 package com.alexandrina.app.ui.screens
 
-import android.content.Intent
-import android.speech.tts.TextToSpeech
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -35,15 +35,21 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.BorderColor
+import androidx.compose.material.icons.rounded.CardGiftcard
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FontDownload
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Headphones
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.NightlightRound
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -58,6 +64,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -85,8 +92,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
@@ -101,18 +109,27 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.alexandrina.app.R
+import com.alexandrina.app.data.db.BookDedicationEntity
 import com.alexandrina.app.data.db.BookEntity
 import com.alexandrina.app.data.db.BookmarkEntity
 import com.alexandrina.app.data.db.ChapterEntity
 import com.alexandrina.app.data.db.CustomFontEntity
 import com.alexandrina.app.data.prefs.AppPreferences
 import com.alexandrina.app.parsers.SentenceSegmenter
+import com.alexandrina.app.service.OnlineNeuralTtsClient
 import com.alexandrina.app.service.PlaybackUiState
 import com.alexandrina.app.service.SleepTimerState
+import com.alexandrina.app.service.SoundEnhancerConfig
 import com.alexandrina.app.ui.components.BookCoverView
+import com.alexandrina.app.ui.components.TreeRatingCard
+import com.alexandrina.app.ui.components.TreeStageGraphic
 import com.alexandrina.app.ui.theme.AlexandrinaPalettes
 import com.alexandrina.app.ui.theme.FontRegistry
 import com.alexandrina.app.ui.theme.LocalAlexandrinaPalette
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private data class SelectionTarget(
     val paragraphIndex: Int,
@@ -139,6 +156,7 @@ fun BookExperienceScreen(
     isLoadingReader: Boolean,
     bookmarks: List<BookmarkEntity>,
     customFonts: List<CustomFontEntity>,
+    dedications: List<BookDedicationEntity> = emptyList(),
     prefs: AppPreferences,
     playback: PlaybackUiState,
     initialAudioMode: Boolean,
@@ -155,6 +173,10 @@ fun BookExperienceScreen(
     onPreviewVoice: (String) -> Unit,
     onRefreshVoices: () -> Unit,
     onSelectTtsEngine: (String) -> Unit,
+    onCacheCurrentChapter: () -> Unit = {},
+    onRateBook: (Int) -> Unit = {},
+    onMarkRatingPromptShown: () -> Unit = {},
+    onOpenShareBook: () -> Unit = {},
     onUpdatePrefs: (syncTts: Boolean, (AppPreferences) -> AppPreferences) -> Unit,
     onImportCustomFont: () -> Unit,
     onSaveHighlightOrNote: (
@@ -175,7 +197,6 @@ fun BookExperienceScreen(
     onLookupDictionary: (String) -> Unit,
     onExportBookmarksMd: (BookEntity, List<BookmarkEntity>) -> Unit
 ) {
-    val context = LocalContext.current
     val palette = LocalAlexandrinaPalette.current
     val isAudioFile = book.format == "AUDIO"
     var isAudioMode by remember(book.id, isAudioFile, initialAudioMode) {
@@ -186,6 +207,8 @@ fun BookExperienceScreen(
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var showSleepSheet by remember { mutableStateOf(false) }
     var showBookmarkDialog by remember { mutableStateOf(false) }
+    var showCompletionRatePrompt by remember(book.id) { mutableStateOf(false) }
+    var chainExpanded by remember(book.id) { mutableStateOf(false) }
     var selectionTarget by remember { mutableStateOf<SelectionTarget?>(null) }
     var editingBookmark by remember { mutableStateOf<BookmarkEntity?>(null) }
 
@@ -232,12 +255,19 @@ fun BookExperienceScreen(
         }
     }
 
+    LaunchedEffect(activeProgressPct, book.rating, book.ratingPromptShown) {
+        if (activeProgressPct >= 99.5f && book.rating == 0 && !book.ratingPromptShown && !showCompletionRatePrompt) {
+            showCompletionRatePrompt = true
+            onMarkRatingPromptShown()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.background)
     ) {
-        // Top App Bar with Leer | Audio Segmented Switcher
+        // Clean decluttered Top App Bar: Back | Leer/Audio | 2 icons max
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -264,28 +294,12 @@ fun BookExperienceScreen(
             }
             Spacer(Modifier.weight(1f))
             if (!isAudioFile && !isAudioMode) {
-                IconButton(onClick = {
-                    val pIdx = activeSpan?.paragraphIndex ?: 0
-                    val pText = paragraphs.getOrNull(pIdx).orEmpty()
-                    if (pText.isNotBlank()) {
-                        val s = activeSpan?.startInParagraph?.coerceIn(0, pText.length) ?: 0
-                        val e = activeSpan?.endInParagraph?.coerceIn(s, pText.length) ?: pText.length
-                        selectionTarget = SelectionTarget(
-                            paragraphIndex = pIdx,
-                            paragraphText = pText,
-                            initialRange = TextRange(s, e),
-                            sentenceIndex = activeSentenceIdx
-                        )
-                    }
-                }) {
-                    Icon(Icons.Rounded.BorderColor, "Remarcar o diccionario", tint = palette.textPrimary)
-                }
                 IconButton(onClick = { showAppearanceSheet = true }) {
                     Icon(Icons.Rounded.FontDownload, "Tipografía y colores", tint = palette.textPrimary)
                 }
             } else {
-                IconButton(onClick = { showBookmarkDialog = true }) {
-                    Icon(Icons.Rounded.BookmarkAdd, "Guardar marcador", tint = palette.textPrimary)
+                IconButton(onClick = { showSleepSheet = true }) {
+                    Icon(Icons.Rounded.NightlightRound, "Temporizador de sueño", tint = palette.textPrimary)
                 }
             }
             IconButton(onClick = { showChaptersSheet = true }) {
@@ -506,6 +520,96 @@ fun BookExperienceScreen(
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 item {
+                    if (activeChapterIdx == 0 && dedications.isNotEmpty()) {
+                        val dateFmt = remember { SimpleDateFormat("dd MMM yyyy", Locale("es", "ES")) }
+                        val latest = dedications.last()
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFFFAF9F6),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 18.dp)
+                                .border(1.5.dp, Color(0xFF9F1239), RoundedCornerShape(16.dp))
+                                .animateContentSize()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_alexandrina_seal),
+                                    contentDescription = null,
+                                    colorFilter = ColorFilter.tint(Color(0xFF9F1239)),
+                                    modifier = Modifier.size(56.dp)
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "EX LIBRIS · ALEXANDRINA",
+                                    fontSize = 10.sp,
+                                    letterSpacing = 1.6.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF9F1239)
+                                )
+                                if (latest.treeRating > 0) {
+                                    Spacer(Modifier.height(6.dp))
+                                    TreeStageGraphic(stage = latest.treeRating, modifier = Modifier.size(34.dp))
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "De ${latest.senderAlias} para ${latest.recipientAlias}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF9F1239),
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "«${latest.message}»",
+                                    fontFamily = FontRegistry.LiterataFamily,
+                                    fontStyle = FontStyle.Italic,
+                                    fontSize = 15.5.sp,
+                                    lineHeight = 22.sp,
+                                    color = Color(0xFF1F1B18),
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    dateFmt.format(Date(latest.createdAt)),
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF655A54)
+                                )
+                                if (dedications.size > 1) {
+                                    TextButton(onClick = { chainExpanded = !chainExpanded }) {
+                                        Text(
+                                            if (chainExpanded) "Ocultar dedicatorias anteriores" else "Ver cadena de ${dedications.size} lectores",
+                                            fontSize = 12.sp,
+                                            color = Color(0xFF9F1239)
+                                        )
+                                    }
+                                    if (chainExpanded) {
+                                        dedications.dropLast(1).asReversed().forEach { prev ->
+                                            HorizontalDivider(color = Color(0x339F1239), modifier = Modifier.padding(vertical = 6.dp))
+                                            Text(
+                                                "De ${prev.senderAlias} para ${prev.recipientAlias} · ${dateFmt.format(Date(prev.createdAt))}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = Color(0xFF9F1239),
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Text(
+                                                "«${prev.message}»",
+                                                fontFamily = FontRegistry.LiterataFamily,
+                                                fontStyle = FontStyle.Italic,
+                                                fontSize = 13.5.sp,
+                                                color = Color(0xFF3E3530),
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Column(modifier = Modifier.padding(bottom = 10.dp)) {
                         Text(
                             text = "CAPÍTULO ${activeChapterIdx + 1} DE ${chapters.size.coerceAtLeast(1)}",
@@ -988,193 +1092,210 @@ fun BookExperienceScreen(
         }
     }
 
-    // === Voice & Prosody Studio Sheet (Spanish ONLY + Acoustic Comfort + Multi-Engine) ===
+    // === Simplified Voice Sheet (Network / Offline + 1-tap Cache + 3 Profiles + Collapsed 4-Control Sound Enhancer) ===
     if (showVoiceSheet) {
         var draftRate by remember(prefs.speechRate) { mutableFloatStateOf(prefs.speechRate) }
-        var draftPitch by remember(prefs.speechPitch) { mutableFloatStateOf(prefs.speechPitch) }
-        var showPiperDialog by remember { mutableStateOf(false) }
+        var draftWarmth by remember(prefs.soundWarmth) { mutableFloatStateOf(prefs.soundWarmth) }
+        var draftAntiMetallic by remember(prefs.soundAntiMetallic) { mutableFloatStateOf(prefs.soundAntiMetallic) }
+        var draftRoom by remember(prefs.soundRoomAmbience) { mutableFloatStateOf(prefs.soundRoomAmbience) }
+        var draftPause by remember(prefs.paragraphPauseMs) { mutableFloatStateOf(prefs.paragraphPauseMs.toFloat()) }
+        var showSoundTuning by remember { mutableStateOf(false) }
+
+        val visibleVoices = remember(playback.availableVoices, prefs.useNetworkVoices) {
+            if (prefs.useNetworkVoices) playback.availableVoices
+            else playback.availableVoices.filter { it.isOffline }
+        }
 
         ModalBottomSheet(onDismissRequest = { showVoiceSheet = false }, containerColor = palette.surface) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Estudio de voz (Español)", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Ajusta la calidez, pausas y entonación para escuchar cómodo durante horas.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary
-                )
-                Spacer(Modifier.height(12.dp))
-
-                Text("Timbre / Confort auditivo", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
-                Spacer(Modifier.height(4.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(
-                        listOf(
-                            "WARM" to "Cálido Editorial",
-                            "NIGHT" to "Noche Suave",
-                            "CLEAR" to "Claro",
-                            "DIRECT" to "Directo"
-                        )
-                    ) { (id, lbl) ->
-                        FilterChip(
-                            selected = prefs.voiceTimbrePreset == id,
-                            onClick = { onUpdatePrefs(true) { it.copy(voiceTimbrePreset = id) } },
-                            label = { Text(lbl) }
-                        )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Voz y sonido", style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (playback.isOnline && prefs.useNetworkVoices) palette.accentContainer else palette.surfaceVariant
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (playback.isOnline && prefs.useNetworkVoices) Icons.Rounded.CloudDone else Icons.Rounded.CloudOff,
+                                contentDescription = null,
+                                tint = if (playback.isOnline && prefs.useNetworkVoices) palette.accent else palette.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = if (playback.isOnline && prefs.useNetworkVoices) "En red · Neuronal" else "Offline · Local",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (playback.isOnline && prefs.useNetworkVoices) palette.accent else palette.textSecondary
+                            )
+                        }
                     }
                 }
-                Spacer(Modifier.height(10.dp))
 
-                Text("Estilo de narración", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
-                Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        "EXPRESSIVE" to "Expresiva",
-                        "NATURAL" to "Natural",
-                        "FLAT" to "Estándar"
-                    ).forEach { (id, lbl) ->
-                        FilterChip(
-                            selected = prefs.prosodyMode == id,
-                            onClick = { onUpdatePrefs(true) { it.copy(prosodyMode = id) } },
-                            label = { Text(lbl) }
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-
-                // Dialogue differentiation toggle + optional secondary Spanish voice
+                // Network toggle + 1-tap chapter download
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        "Diferenciar diálogos del narrador",
+                        "Usar voces en red cuando haya internet",
                         style = MaterialTheme.typography.bodyMedium,
                         color = palette.textPrimary,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
                     Switch(
-                        checked = prefs.dialogueVoiceStyle,
-                        onCheckedChange = { c -> onUpdatePrefs(true) { it.copy(dialogueVoiceStyle = c) } }
+                        checked = prefs.useNetworkVoices,
+                        onCheckedChange = { c -> onUpdatePrefs(true) { it.copy(useNetworkVoices = c) } }
                     )
                 }
 
-                val voices = playback.availableVoices
-                if (prefs.dialogueVoiceStyle && voices.size >= 2) {
-                    Text("Voz para diálogos:", style = MaterialTheme.typography.labelMedium, color = palette.textSecondary)
+                if (!isAudioFile) {
+                    if (playback.isDownloadingChapterAudio) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Descargando capítulo… ${(playback.chapterDownloadProgress * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.accent
+                            )
+                            LinearProgressIndicator(
+                                progress = { playback.chapterDownloadProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = palette.accent
+                            )
+                        }
+                    } else if (playback.isCurrentChapterCached) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.surfaceVariant.copy(alpha = 0.6f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.CheckCircle, null, tint = palette.success, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Capítulo guardado offline con voz neuronal",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.textPrimary
+                            )
+                        }
+                    } else if (prefs.useNetworkVoices) {
+                        OutlinedButton(
+                            onClick = onCacheCurrentChapter,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.CloudDownload, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Descargar este capítulo para offline")
+                        }
+                    }
+                }
+
+                // 3 One-Tap Sound Profiles
+                Column {
+                    Text("Perfil de sonido", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
                     Spacer(Modifier.height(4.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "WARM" to "Cálido",
+                            "NIGHT" to "Noche",
+                            "CLEAR" to "Nítido"
+                        ).forEach { (id, lbl) ->
                             FilterChip(
-                                selected = prefs.ttsDialogueVoiceName.isBlank(),
-                                onClick = { onUpdatePrefs(true) { it.copy(ttsDialogueVoiceName = "") } },
-                                label = { Text("Matiz automático") }
-                            )
-                        }
-                        items(voices, key = { "dlg_${it.name}" }) { v ->
-                            FilterChip(
-                                selected = prefs.ttsDialogueVoiceName == v.name,
-                                onClick = { onUpdatePrefs(true) { it.copy(ttsDialogueVoiceName = v.name) } },
-                                label = { Text(v.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-
-                // Multi-engine selector if more than one TTS engine is installed
-                if (playback.availableEngines.size > 1) {
-                    Text("Motor TTS del teléfono", style = MaterialTheme.typography.labelLarge, color = palette.textSecondary)
-                    Spacer(Modifier.height(4.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(playback.availableEngines, key = { it.packageName }) { eng ->
-                            val selected = playback.activeEnginePackage == eng.packageName ||
-                                (prefs.ttsEnginePackage == eng.packageName)
-                            FilterChip(
-                                selected = selected,
-                                onClick = { onSelectTtsEngine(eng.packageName) },
-                                label = { Text(eng.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                selected = prefs.voiceTimbrePreset == id,
+                                onClick = {
+                                    val cfg = SoundEnhancerConfig.fromPreset(id)
+                                    draftWarmth = cfg.warmth
+                                    draftAntiMetallic = cfg.antiMetallic
+                                    draftRoom = cfg.roomAmbience
+                                    onUpdatePrefs(true) {
+                                        it.copy(
+                                            voiceTimbrePreset = cfg.preset,
+                                            soundWarmth = cfg.warmth,
+                                            soundAntiMetallic = cfg.antiMetallic,
+                                            soundRoomAmbience = cfg.roomAmbience
+                                        )
+                                    }
+                                },
+                                label = { Text(lbl) }
                             )
                         }
                     }
-                    Spacer(Modifier.height(8.dp))
                 }
 
-                Text("Velocidad: ${String.format("%.2f", draftRate)}×", style = MaterialTheme.typography.labelLarge)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf(0.85f, 1.0f, 1.15f, 1.25f, 1.5f, 1.75f)) { s ->
-                        FilterChip(
-                            selected = kotlin.math.abs(draftRate - s) < 0.02f,
-                            onClick = {
-                                draftRate = s
-                                onUpdatePrefs(true) { it.copy(speechRate = s) }
-                            },
-                            label = { Text("${s}×") }
-                        )
+                // Speed chips + slider
+                Column {
+                    Text("Velocidad: ${String.format("%.2f", draftRate)}×", style = MaterialTheme.typography.labelLarge)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(listOf(0.85f, 1.0f, 1.15f, 1.25f, 1.5f)) { s ->
+                            FilterChip(
+                                selected = kotlin.math.abs(draftRate - s) < 0.02f,
+                                onClick = {
+                                    draftRate = s
+                                    onUpdatePrefs(true) { it.copy(speechRate = s) }
+                                },
+                                label = { Text("${s}×") }
+                            )
+                        }
                     }
+                    Slider(
+                        value = draftRate,
+                        onValueChange = { draftRate = it },
+                        onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechRate = draftRate) } },
+                        valueRange = 0.5f..2.25f
+                    )
                 }
-                Slider(
-                    value = draftRate,
-                    onValueChange = { draftRate = it },
-                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechRate = draftRate) } },
-                    valueRange = 0.5f..2.25f
-                )
-                Text("Tono base: ${String.format("%.2f", draftPitch)}", style = MaterialTheme.typography.labelLarge)
-                Slider(
-                    value = draftPitch,
-                    onValueChange = { draftPitch = it },
-                    onValueChangeFinished = { onUpdatePrefs(true) { it.copy(speechPitch = draftPitch) } },
-                    valueRange = 0.7f..1.3f
-                )
 
+                // Clean Spanish Voice Selector
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Voces en español (${voices.size})", style = MaterialTheme.typography.labelLarge)
+                    Text("Voces en español (${visibleVoices.size})", style = MaterialTheme.typography.labelLarge)
                     TextButton(onClick = { onPreviewVoice(prefs.ttsVoiceName) }) {
                         Icon(Icons.AutoMirrored.Rounded.VolumeUp, null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("Probar")
                     }
                 }
-                if (voices.isEmpty()) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.background)
-                            .padding(14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            "No se detectaron voces en español descargadas en este motor.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = palette.textSecondary,
-                            textAlign = TextAlign.Center
-                        )
-                    }
+                if (visibleVoices.isEmpty()) {
+                    Text(
+                        "No se detectaron voces locales en español. Activa las voces en red o instala español en los ajustes del teléfono.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(10.dp)
+                    )
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        voices.forEach { v ->
-                            val selected = prefs.ttsVoiceName == v.name || (prefs.ttsVoiceName.isBlank() && v == voices.first())
+                        visibleVoices.forEach { v ->
+                            val selected = prefs.ttsVoiceName == v.name || (prefs.ttsVoiceName.isBlank() && v == visibleVoices.first())
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(10.dp))
                                     .background(if (selected) palette.accentContainer else Color.Transparent)
                                     .clickable {
                                         onUpdatePrefs(true) { it.copy(ttsVoiceName = v.name) }
                                         onPreviewVoice(v.name)
                                     }
-                                    .padding(10.dp),
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -1192,79 +1313,129 @@ fun BookExperienceScreen(
                     }
                 }
 
-                Spacer(Modifier.height(12.dp))
+                // Collapsed "Mejorar sonido" accordion with 4 intuitive controls
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = palette.background,
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, palette.outline, RoundedCornerShape(12.dp))
+                        .animateContentSize()
                 ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            "Recursos para voces aún más naturales",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = palette.textPrimary
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(
-                                onClick = {
-                                    val ok = runCatching {
-                                        context.startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA))
-                                    }.isSuccess
-                                    if (!ok) {
-                                        runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showSoundTuning = !showSoundTuning }
+                                .padding(vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "Mejorar sonido",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.accent,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Icon(
+                                if (showSoundTuning) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = palette.accent
+                            )
+                        }
+                        if (showSoundTuning) {
+                            Text("Calidez / Graves: ${(draftWarmth * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = draftWarmth,
+                                onValueChange = { draftWarmth = it },
+                                onValueChangeFinished = { onUpdatePrefs(true) { it.copy(soundWarmth = draftWarmth) } },
+                                valueRange = 0f..1f
+                            )
+                            Text("Suavizado anti-metálico: ${(draftAntiMetallic * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = draftAntiMetallic,
+                                onValueChange = { draftAntiMetallic = it },
+                                onValueChangeFinished = { onUpdatePrefs(true) { it.copy(soundAntiMetallic = draftAntiMetallic) } },
+                                valueRange = 0f..1f
+                            )
+                            Text("Acústica de sala: ${(draftRoom * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = draftRoom,
+                                onValueChange = { draftRoom = it },
+                                onValueChangeFinished = { onUpdatePrefs(true) { it.copy(soundRoomAmbience = draftRoom) } },
+                                valueRange = 0f..1f
+                            )
+                            Text("Pausas naturales: ${draftPause.toInt()} ms", style = MaterialTheme.typography.labelMedium)
+                            Slider(
+                                value = draftPause,
+                                onValueChange = { draftPause = it },
+                                onValueChangeFinished = { onUpdatePrefs(true) { it.copy(paragraphPauseMs = draftPause.toInt()) } },
+                                valueRange = 0f..1200f
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Instalar voces HD", fontSize = 12.sp, maxLines = 1)
+                                Text("Diferenciar diálogos del narrador", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                Switch(
+                                    checked = prefs.dialogueVoiceStyle,
+                                    onCheckedChange = { c -> onUpdatePrefs(true) { it.copy(dialogueVoiceStyle = c) } }
+                                )
                             }
-                            OutlinedButton(
-                                onClick = { showPiperDialog = true },
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                            ) {
-                                Text("Piper offline", fontSize = 12.sp, maxLines = 1)
+                            if (playback.availableEngines.size > 1) {
+                                Text("Motor local de respaldo", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)) {
+                                    items(playback.availableEngines, key = { it.packageName }) { eng ->
+                                        val selected = playback.activeEnginePackage == eng.packageName || prefs.ttsEnginePackage == eng.packageName
+                                        FilterChip(
+                                            selected = selected,
+                                            onClick = { onSelectTtsEngine(eng.packageName) },
+                                            label = { Text(eng.label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(16.dp))
             }
         }
+    }
 
-        if (showPiperDialog) {
-            AlertDialog(
-                onDismissRequest = { showPiperDialog = false },
-                title = { Text("Voces neuronales offline (SherpaTTS)") },
-                text = {
+    // === Gentle 100% Completion Evolutionary Tree Rating & Share Dialog ===
+    if (showCompletionRatePrompt) {
+        AlertDialog(
+            onDismissRequest = { showCompletionRatePrompt = false },
+            title = { Text("¡Terminaste «${book.title}»!") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Si deseas una voz gratuita, muy cómoda y 100% sin conexión (sin depender de Google), puedes instalar SherpaTTS desde F-Droid y descargar un modelo en español de Piper (por ejemplo es_MX-claude-high o es_ES-sharvard-medium).\n\nLuego vuelve aquí o a Ajustes de texto a voz del teléfono y selecciona SherpaTTS."
+                        "¿Qué tanto floreció esta lectura para ti? Puedes calificarla con el árbol y compartirla con dedicatoria.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
                     )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        showPiperDialog = false
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    android.net.Uri.parse("https://f-droid.org/packages/org.woheller69.ttsengine/")
-                                )
-                            )
-                        }
-                    }) { Text("Abrir F-Droid") }
-                },
-                dismissButton = {
-                    TextButton(onClick = {
-                        showPiperDialog = false
-                        runCatching { context.startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
-                    }) { Text("Ajustes TTS") }
+                    TreeRatingCard(
+                        rating = book.rating,
+                        onRate = { r -> onRateBook(r) }
+                    )
                 }
-            )
-        }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCompletionRatePrompt = false
+                    onOpenShareBook()
+                }) {
+                    Icon(Icons.Rounded.CardGiftcard, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Dedicar / Compartir")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCompletionRatePrompt = false }) { Text("Ahora no") }
+            }
+        )
     }
 
     // === Reader Appearance Sheet (Alignment, Bold, Italic, Size -A/+A, Colors, Fonts) ===

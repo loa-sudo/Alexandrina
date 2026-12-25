@@ -19,11 +19,51 @@ data class PcmAudioBuffer(
 )
 
 /**
- * Pure-Kotlin, zero-dependency acoustic mastering processor for Android TTS output.
+ * Intuitive 4-parameter sound enhancer configuration mapped from the 3 quick profiles
+ * (Cálido, Noche, Nítido) or fine-tuned by the user in "Mejorar sonido".
+ */
+data class SoundEnhancerConfig(
+    val preset: String = "WARM",
+    val warmth: Float = 0.62f,        // 0..1 -> low-shelf body around 185 Hz
+    val antiMetallic: Float = 0.65f,  // 0..1 -> notch 3.45 kHz + high-shelf de-esser 4.5 kHz
+    val roomAmbience: Float = 0.25f   // 0..1 -> warm damped early reflections (17/29/43 ms)
+) {
+    companion object {
+        fun fromPreset(preset: String): SoundEnhancerConfig = when (preset.uppercase()) {
+            "NIGHT" -> SoundEnhancerConfig(
+                preset = "NIGHT",
+                warmth = 0.55f,
+                antiMetallic = 0.88f,
+                roomAmbience = 0.20f
+            )
+            "CLEAR" -> SoundEnhancerConfig(
+                preset = "CLEAR",
+                warmth = 0.28f,
+                antiMetallic = 0.35f,
+                roomAmbience = 0.08f
+            )
+            "DIRECT" -> SoundEnhancerConfig(
+                preset = "DIRECT",
+                warmth = 0f,
+                antiMetallic = 0f,
+                roomAmbience = 0f
+            )
+            else -> SoundEnhancerConfig(
+                preset = "WARM",
+                warmth = 0.62f,
+                antiMetallic = 0.65f,
+                roomAmbience = 0.25f
+            )
+        }
+    }
+}
+
+/**
+ * Pure-Kotlin, zero-dependency acoustic mastering processor for Android & neural TTS output.
  *
- * Removes harsh metallic sibilance, adds warm low-mid body for long audiobook sessions,
- * trims unpredictable engine silence padding, applies soft limiting and click-free fades,
- * and appends sample-accurate breathing room between clauses and paragraphs.
+ * Adds warm low-mid body, tames metallic/harsh sibilance (3.45 kHz & 4.5 kHz), gently adds
+ * warm damped early-reflection room ambience so dry voices breathe naturally, trims engine
+ * silence padding, applies soft limiting and click-free fades, and pads exact pauses.
  */
 object TtsAudioMaster {
     private const val SILENCE_THRESHOLD = 18
@@ -197,9 +237,26 @@ object TtsAudioMaster {
         return out
     }
 
+    /**
+     * Backward-compatible preset-only mastering overload.
+     */
     fun masterClause(
         buffer: PcmAudioBuffer,
         preset: String,
+        postSilenceMs: Long
+    ): PcmAudioBuffer = masterClause(
+        buffer = buffer,
+        config = SoundEnhancerConfig.fromPreset(preset),
+        postSilenceMs = postSilenceMs
+    )
+
+    /**
+     * Full 4-control mastering pipeline: warmth low-shelf, anti-metallic notch + de-esser,
+     * optional clarity boost, warm damped early-reflection room ambience, soft limiter, and fades.
+     */
+    fun masterClause(
+        buffer: PcmAudioBuffer,
+        config: SoundEnhancerConfig,
         postSilenceMs: Long
     ): PcmAudioBuffer {
         val ch = buffer.channels.coerceIn(1, 2)
@@ -208,7 +265,12 @@ object TtsAudioMaster {
         val totalFrames = src.size / ch
         if (totalFrames == 0) return buffer
 
-        // 1. Trim excessive engine leading/trailing digital silence while keeping a 12ms breath margin
+        val warmth = config.warmth.coerceIn(0f, 1f).toDouble()
+        val antiMetallic = config.antiMetallic.coerceIn(0f, 1f).toDouble()
+        val room = config.roomAmbience.coerceIn(0f, 1f).toDouble()
+        val isDirect = config.preset.equals("DIRECT", ignoreCase = true)
+
+        // 1. Trim excessive engine leading/trailing digital silence while keeping 12ms breath margin
         val marginFrames = ((sr * TRIM_MARGIN_MS) / 1000L).toInt()
         var firstFrame = 0
         while (firstFrame < totalFrames) {
@@ -238,117 +300,138 @@ object TtsAudioMaster {
         val trimEnd = if (firstFrame >= totalFrames) totalFrames - 1 else (lastFrame + marginFrames).coerceAtMost(totalFrames - 1)
         val voicedFrames = (trimEnd - trimStart + 1).coerceAtLeast(1)
 
+        // Short tail only when room ambience is active so reflections decay smoothly into the pause
+        val tailFrames = if (!isDirect && room > 0.02) (sr * 43L / 1000L).toInt() else 0
         val silenceFrames = ((sr * postSilenceMs.coerceIn(0L, 2500L)) / 1000L).toInt()
-        val out = ShortArray((voicedFrames + silenceFrames) * ch)
+        val totalOutFrames = voicedFrames + silenceFrames
+        val out = ShortArray(totalOutFrames * ch)
 
-        // 2. Build 2-stage RBJ biquad EQ chain per channel based on preset
-        val normalizedPreset = preset.uppercase()
-        val stage1: Array<Biquad>?
-        val stage2: Array<Biquad>?
-        when (normalizedPreset) {
-            "WARM" -> {
-                stage1 = Array(ch) { Biquad.lowShelf(sr, 190.0, +2.8) }
-                stage2 = Array(ch) { Biquad.highShelf(sr, 4800.0, -3.8) }
-            }
-            "NIGHT" -> {
-                stage1 = Array(ch) { Biquad.lowShelf(sr, 180.0, +2.2) }
-                stage2 = Array(ch) { Biquad.highShelf(sr, 3800.0, -5.5) }
-            }
-            "CLEAR" -> {
-                stage1 = Array(ch) { Biquad.peaking(sr, 2300.0, +1.8, q = 1.0) }
-                stage2 = Array(ch) { Biquad.highShelf(sr, 6200.0, -2.0) }
-            }
-            else -> {
-                stage1 = null
-                stage2 = null
-            }
-        }
+        // 2. Build biquad chain per channel
+        val warmShelf = if (!isDirect && warmth > 0.02) {
+            Array(ch) { Biquad.lowShelf(sr, 185.0, warmth * 5.2) }
+        } else null
+        val metallicNotch = if (!isDirect && antiMetallic > 0.02) {
+            Array(ch) { Biquad.peaking(sr, 3450.0, -antiMetallic * 4.4, q = 1.35) }
+        } else null
+        val deEsserShelf = if (!isDirect && antiMetallic > 0.02) {
+            Array(ch) { Biquad.highShelf(sr, 4500.0, -antiMetallic * 7.2) }
+        } else null
+        val clarityPeak = if (!isDirect && config.preset.equals("CLEAR", ignoreCase = true)) {
+            Array(ch) { Biquad.peaking(sr, 2300.0, +1.6, q = 1.05) }
+        } else null
 
-        val fadeInFrames = minOf(((sr * FADE_IN_MS) / 1000L).toInt().coerceAtLeast(1), voicedFrames / 2)
-        val fadeOutFrames = minOf(((sr * FADE_OUT_MS) / 1000L).toInt().coerceAtLeast(1), voicedFrames / 2)
+        val fadeInFrames = ((sr * FADE_IN_MS) / 1000L).toInt().coerceAtMost(voicedFrames / 2)
+        val fadeOutFrames = ((sr * FADE_OUT_MS) / 1000L).toInt().coerceAtMost(voicedFrames / 2)
 
+        // 3. Intermediate float buffer for EQ + fades (plus optional room reflection tail)
+        val dryFrames = minOf(totalOutFrames, voicedFrames + tailFrames)
+        val eqBuf = FloatArray(dryFrames * ch)
         for (i in 0 until voicedFrames) {
-            // Cosine click-free fade envelope
-            val env = when {
-                fadeInFrames > 1 && i < fadeInFrames -> 0.5 * (1.0 - cos(PI * i / fadeInFrames))
-                fadeOutFrames > 1 && i >= voicedFrames - fadeOutFrames -> {
-                    val rem = voicedFrames - 1 - i
-                    0.5 * (1.0 - cos(PI * rem / fadeOutFrames))
-                }
-                else -> 1.0
+            val srcIdx = (trimStart + i) * ch
+            var env = 1.0
+            if (fadeInFrames > 0 && i < fadeInFrames) {
+                env *= 0.5 * (1.0 - cos(PI * i / fadeInFrames))
             }
-
-            val srcFrame = trimStart + i
+            val distEnd = voicedFrames - 1 - i
+            if (fadeOutFrames > 0 && distEnd < fadeOutFrames) {
+                env *= 0.5 * (1.0 - cos(PI * distEnd / fadeOutFrames))
+            }
             for (c in 0 until ch) {
-                var x = src[srcFrame * ch + c] / 32768.0
-                if (stage1 != null && stage2 != null) {
-                    x = stage2[c].process(stage1[c].process(x))
-                }
-                // Soft-knee peak limiter prevents harsh clipping after low-shelf warmth boost
-                val limited = if (abs(x) > 0.85) {
-                    val sign = if (x >= 0.0) 1.0 else -1.0
-                    sign * (0.85 + 0.15 * tanh((abs(x) - 0.85) / 0.15))
-                } else {
-                    x
-                }
-                val finalSample = (limited * env * 32767.0).roundToInt().coerceIn(-32768, 32767)
-                out[i * ch + c] = finalSample.toShort()
+                var x = src[srcIdx + c].toDouble() / 32768.0
+                if (warmShelf != null) x = warmShelf[c].process(x)
+                if (metallicNotch != null) x = metallicNotch[c].process(x)
+                if (deEsserShelf != null) x = deEsserShelf[c].process(x)
+                if (clarityPeak != null) x = clarityPeak[c].process(x)
+                eqBuf[i * ch + c] = (x * env).toFloat()
             }
         }
 
-        // Trailing silence frames are already initialized to 0 in ShortArray
+        // 4. Warm early-reflections room ambience (17 ms, 29 ms, 43 ms) with 1-pole low-pass at ~2.6 kHz
+        val useRoom = !isDirect && room > 0.02
+        val d1 = (sr * 17L / 1000L).toInt().coerceAtLeast(1)
+        val d2 = (sr * 29L / 1000L).toInt().coerceAtLeast(1)
+        val d3 = (sr * 43L / 1000L).toInt().coerceAtLeast(1)
+        val lpAlpha = (1.0 - kotlin.math.exp(-2.0 * PI * 2600.0 / sr)).coerceIn(0.05, 0.95)
+        val lpState = DoubleArray(ch)
+        val wetMix = if (useRoom) room * 0.16 else 0.0
+
+        val normFactor = 1.0 / tanh(1.08)
+        for (i in 0 until dryFrames) {
+            val base = i * ch
+            for (c in 0 until ch) {
+                var sample = eqBuf[base + c].toDouble()
+                if (useRoom) {
+                    val tap1 = if (i >= d1) eqBuf[(i - d1) * ch + c].toDouble() else 0.0
+                    val tap2 = if (i >= d2) eqBuf[(i - d2) * ch + c].toDouble() else 0.0
+                    val tap3 = if (i >= d3) eqBuf[(i - d3) * ch + c].toDouble() else 0.0
+                    val reflection = tap1 * 0.50 + tap2 * 0.32 + tap3 * 0.18
+                    lpState[c] += lpAlpha * (reflection - lpState[c])
+                    sample += lpState[c] * wetMix
+                }
+                val limited = tanh(sample * 1.08) * normFactor
+                out[base + c] = (limited * 32767.0).roundToInt().coerceIn(-32768, 32767).toShort()
+            }
+        }
+
         return PcmAudioBuffer(samples = out, sampleRate = sr, channels = ch)
     }
 
-    fun concatBuffers(buffers: List<PcmAudioBuffer>): PcmAudioBuffer? {
-        val nonEmpty = buffers.filter { it.samples.isNotEmpty() }
-        if (nonEmpty.isEmpty()) return null
-        if (nonEmpty.size == 1) return nonEmpty.first()
+    fun concatBuffers(parts: List<PcmAudioBuffer>): PcmAudioBuffer? {
+        if (parts.isEmpty()) return null
+        if (parts.size == 1) return parts.first()
+        val ref = parts.first()
+        val targetSr = ref.sampleRate
+        val targetCh = ref.channels.coerceIn(1, 2)
 
-        val targetRate = nonEmpty.first().sampleRate
-        val targetCh = nonEmpty.first().channels
-
-        val converted = nonEmpty.map { buf ->
-            if (buf.sampleRate == targetRate && buf.channels == targetCh) buf
-            else resampleAndMatchChannels(buf, targetRate, targetCh)
+        val converted = parts.map { part ->
+            if (part.sampleRate == targetSr && part.channels == targetCh) {
+                part.samples
+            } else {
+                resampleAndMatchChannels(part, targetSr, targetCh)
+            }
         }
-
-        val totalLen = converted.sumOf { it.samples.size }
-        val merged = ShortArray(totalLen)
+        val total = converted.sumOf { it.size }
+        val joined = ShortArray(total)
         var offset = 0
-        for (buf in converted) {
-            buf.samples.copyInto(merged, destinationOffset = offset)
-            offset += buf.samples.size
+        for (arr in converted) {
+            arr.copyInto(joined, destinationOffset = offset)
+            offset += arr.size
         }
-        return PcmAudioBuffer(samples = merged, sampleRate = targetRate, channels = targetCh)
+        return PcmAudioBuffer(samples = joined, sampleRate = targetSr, channels = targetCh)
     }
 
     private fun resampleAndMatchChannels(
         src: PcmAudioBuffer,
-        targetRate: Int,
+        targetSr: Int,
         targetCh: Int
-    ): PcmAudioBuffer {
-        val srcFrames = src.samples.size / src.channels
-        if (srcFrames == 0) return PcmAudioBuffer(ShortArray(0), targetRate, targetCh)
-        val outFrames = ((srcFrames.toLong() * targetRate) / src.sampleRate).toInt().coerceAtLeast(1)
-        val out = ShortArray(outFrames * targetCh)
-        val ratio = (srcFrames - 1).toDouble() / (outFrames - 1).coerceAtLeast(1)
+    ): ShortArray {
+        val srcCh = src.channels.coerceIn(1, 2)
+        val srcFrames = src.samples.size / srcCh
+        if (srcFrames == 0) return ShortArray(0)
+        val ratio = src.sampleRate.toDouble() / targetSr.toDouble()
+        val dstFrames = (srcFrames / ratio).roundToInt().coerceAtLeast(1)
+        val out = ShortArray(dstFrames * targetCh)
 
-        for (i in 0 until outFrames) {
-            val fIdx = i * ratio
-            val i0 = fIdx.toInt().coerceIn(0, srcFrames - 1)
-            val i1 = (i0 + 1).coerceIn(0, srcFrames - 1)
-            val frac = fIdx - i0
+        for (i in 0 until dstFrames) {
+            val pos = i * ratio
+            val idx0 = pos.toInt().coerceIn(0, srcFrames - 1)
+            val idx1 = (idx0 + 1).coerceAtMost(srcFrames - 1)
+            val frac = pos - idx0
 
-            val mono0 = if (src.channels == 1) src.samples[i0].toDouble()
-            else (src.samples[i0 * 2] + src.samples[i0 * 2 + 1]) * 0.5
-            val mono1 = if (src.channels == 1) src.samples[i1].toDouble()
-            else (src.samples[i1 * 2] + src.samples[i1 * 2 + 1]) * 0.5
-            val sample = (mono0 + (mono1 - mono0) * frac).roundToInt().coerceIn(-32768, 32767).toShort()
+            val mono = if (srcCh == 2) {
+                val s0 = (src.samples[idx0 * 2] + src.samples[idx0 * 2 + 1]) * 0.5
+                val s1 = (src.samples[idx1 * 2] + src.samples[idx1 * 2 + 1]) * 0.5
+                s0 + (s1 - s0) * frac
+            } else {
+                val s0 = src.samples[idx0].toDouble()
+                val s1 = src.samples[idx1].toDouble()
+                s0 + (s1 - s0) * frac
+            }
+            val sample = mono.roundToInt().coerceIn(-32768, 32767).toShort()
             for (c in 0 until targetCh) {
                 out[i * targetCh + c] = sample
             }
         }
-        return PcmAudioBuffer(out, targetRate, targetCh)
+        return out
     }
 }

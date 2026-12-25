@@ -48,6 +48,12 @@ interface BookDao {
     @Query("UPDATE books SET title = :title, author = :author, description = :description WHERE id = :bookId")
     suspend fun updateMetadata(bookId: String, title: String, author: String, description: String)
 
+    @Query("UPDATE books SET rating = :rating WHERE id = :bookId")
+    suspend fun updateRating(bookId: String, rating: Int)
+
+    @Query("UPDATE books SET ratingPromptShown = 1 WHERE id = :bookId")
+    suspend fun markRatingPromptShown(bookId: String)
+
     @Query(
         """
         UPDATE books SET
@@ -214,6 +220,51 @@ interface CustomFontDao {
     suspend fun deleteById(id: String)
 }
 
+@Dao
+interface DedicationDao {
+    @Query("SELECT * FROM book_dedications ORDER BY createdAt DESC, orderIndex DESC")
+    fun observeAll(): Flow<List<BookDedicationEntity>>
+
+    @Query("SELECT * FROM book_dedications WHERE bookId = :bookId ORDER BY orderIndex ASC, createdAt ASC")
+    fun observeForBook(bookId: String): Flow<List<BookDedicationEntity>>
+
+    @Query("SELECT * FROM book_dedications WHERE bookId = :bookId ORDER BY orderIndex ASC, createdAt ASC")
+    suspend fun getForBook(bookId: String): List<BookDedicationEntity>
+
+    @Query("SELECT * FROM book_dedications ORDER BY orderIndex ASC, createdAt ASC")
+    suspend fun getAll(): List<BookDedicationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(dedication: BookDedicationEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(dedications: List<BookDedicationEntity>)
+
+    @Query("DELETE FROM book_dedications WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface CommunityExchangeDao {
+    @Query("SELECT * FROM community_exchanges ORDER BY isFulfilled ASC, createdAt DESC")
+    fun observeAll(): Flow<List<CommunityExchangeEntity>>
+
+    @Query("SELECT * FROM community_exchanges ORDER BY createdAt DESC")
+    suspend fun getAll(): List<CommunityExchangeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(exchange: CommunityExchangeEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(exchanges: List<CommunityExchangeEntity>)
+
+    @Query("UPDATE community_exchanges SET isFulfilled = :fulfilled WHERE id = :id")
+    suspend fun setFulfilled(id: String, fulfilled: Boolean)
+
+    @Query("DELETE FROM community_exchanges WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
 @Database(
     entities = [
         BookEntity::class,
@@ -222,9 +273,11 @@ interface CustomFontDao {
         BookShelfCrossRef::class,
         BookmarkEntity::class,
         ListeningHistoryEntity::class,
-        CustomFontEntity::class
+        CustomFontEntity::class,
+        BookDedicationEntity::class,
+        CommunityExchangeEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AlexandrinaDatabase : RoomDatabase() {
@@ -234,6 +287,8 @@ abstract class AlexandrinaDatabase : RoomDatabase() {
     abstract fun bookmarkDao(): BookmarkDao
     abstract fun historyDao(): HistoryDao
     abstract fun customFontDao(): CustomFontDao
+    abstract fun dedicationDao(): DedicationDao
+    abstract fun communityExchangeDao(): CommunityExchangeDao
 
     companion object {
         @Volatile
@@ -249,6 +304,51 @@ abstract class AlexandrinaDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN rating INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE books ADD COLUMN ratingPromptShown INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `book_dedications` (
+                        `id` TEXT NOT NULL,
+                        `bookId` TEXT NOT NULL,
+                        `senderAlias` TEXT NOT NULL,
+                        `recipientAlias` TEXT NOT NULL,
+                        `message` TEXT NOT NULL,
+                        `treeRating` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `orderIndex` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`bookId`) REFERENCES `books`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_book_dedications_bookId` ON `book_dedications` (`bookId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `community_exchanges` (
+                        `id` TEXT NOT NULL,
+                        `kind` TEXT NOT NULL,
+                        `bookTitle` TEXT NOT NULL,
+                        `bookAuthor` TEXT NOT NULL,
+                        `preferredFormat` TEXT NOT NULL,
+                        `treeRating` INTEGER NOT NULL,
+                        `offerOrSeekNote` TEXT NOT NULL,
+                        `dedicationPreview` TEXT NOT NULL,
+                        `readerAlias` TEXT NOT NULL,
+                        `contactInfo` TEXT NOT NULL,
+                        `linkedBookId` TEXT,
+                        `isMine` INTEGER NOT NULL,
+                        `isFulfilled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AlexandrinaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -256,7 +356,7 @@ abstract class AlexandrinaDatabase : RoomDatabase() {
                     AlexandrinaDatabase::class.java,
                     "alexandrina.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

@@ -46,6 +46,11 @@ data class PlaybackUiState(
     val availableVoices: List<DeviceVoiceInfo> = emptyList(),
     val availableEngines: List<TtsEngineOption> = emptyList(),
     val activeEnginePackage: String = "",
+    val isOnline: Boolean = false,
+    val usingNetworkVoice: Boolean = false,
+    val isDownloadingChapterAudio: Boolean = false,
+    val chapterDownloadProgress: Float = 0f,
+    val isCurrentChapterCached: Boolean = false,
     val sleepTimer: SleepTimerState = SleepTimerState.Off,
     val sleepRemainingSec: Long? = null
 )
@@ -79,6 +84,7 @@ object PlaybackCommandClient {
     const val ACTION_APPLY_TTS_CONFIG = "com.alexandrina.app.action.APPLY_TTS_CONFIG"
     const val ACTION_REFRESH_VOICES = "com.alexandrina.app.action.REFRESH_VOICES"
     const val ACTION_SELECT_ENGINE = "com.alexandrina.app.action.SELECT_ENGINE"
+    const val ACTION_CACHE_CURRENT_CHAPTER = "com.alexandrina.app.action.CACHE_CURRENT_CHAPTER"
     const val ACTION_STOP = "com.alexandrina.app.action.STOP"
 
     const val EXTRA_BOOK_ID = "book_id"
@@ -230,6 +236,12 @@ object PlaybackCommandClient {
     fun selectTtsEngine(context: Context, packageName: String) =
         dispatch(context, ACTION_SELECT_ENGINE, useForeground = false) {
             putExtra(EXTRA_ENGINE_PACKAGE, packageName)
+        }
+
+    fun cacheCurrentChapter(context: Context, bookId: String, chapterIndex: Int) =
+        dispatch(context, ACTION_CACHE_CURRENT_CHAPTER, useForeground = false) {
+            putExtra(EXTRA_BOOK_ID, bookId)
+            putExtra(EXTRA_CHAPTER_INDEX, chapterIndex)
         }
 
     fun stop(context: Context) =

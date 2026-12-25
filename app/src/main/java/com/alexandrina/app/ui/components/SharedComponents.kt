@@ -59,6 +59,7 @@ fun AlexandrinaRavenBadge(
     size: Dp = 34.dp,
     modifier: Modifier = Modifier
 ) {
+    val useFullSeal = size >= 44.dp
     Surface(
         shape = RoundedCornerShape(size * 0.28f),
         color = Color(0xFF9F1239),
@@ -66,10 +67,14 @@ fun AlexandrinaRavenBadge(
         modifier = modifier.size(size)
     ) {
         Icon(
-            painter = painterResource(id = R.drawable.ic_launcher_foreground),
+            painter = painterResource(
+                id = if (useFullSeal) R.drawable.ic_alexandrina_seal else R.drawable.ic_launcher_foreground
+            ),
             contentDescription = "Alexandrina",
             tint = Color.Unspecified,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(if (useFullSeal) (size * 0.08f) else 0.dp)
         )
     }
 }

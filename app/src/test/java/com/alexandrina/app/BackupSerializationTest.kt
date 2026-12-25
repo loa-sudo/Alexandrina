@@ -4,6 +4,8 @@ import com.alexandrina.app.backup.AlexandrinaBackupPayload
 import com.alexandrina.app.backup.BackupManager
 import com.alexandrina.app.backup.BookProgressBackup
 import com.alexandrina.app.backup.BookmarkBackup
+import com.alexandrina.app.backup.CommunityExchangeBackup
+import com.alexandrina.app.backup.DedicationBackup
 import com.alexandrina.app.data.db.BookEntity
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -114,5 +116,66 @@ class BackupSerializationTest {
         assertEquals(-1, decodedLegacy.startOffset)
         assertEquals(-1, decodedLegacy.endOffset)
         assertEquals("BOOKMARK", decodedLegacy.entryType)
+    }
+
+    @Test
+    fun roundTripsV130RatingsDedicationsAndCommunityExchangesWithLegacyDefaults() {
+        val payload = AlexandrinaBackupPayload(
+            version = 2,
+            exportedAt = 1735000000000L,
+            books = listOf(
+                BookProgressBackup(
+                    id = "bk_1",
+                    fileName = "borges.epub",
+                    fileSize = 55000L,
+                    title = "Ficciones",
+                    currentChapterIndex = 1,
+                    currentSentenceIndex = 4,
+                    currentAudioPositionMs = 0L,
+                    progressPercent = 100f,
+                    listenedSeconds = 4000L,
+                    lastOpenedAt = 1735000000000L,
+                    rating = 5
+                )
+            ),
+            dedications = listOf(
+                DedicationBackup(
+                    id = "ded_1",
+                    bookId = "bk_1",
+                    senderAlias = "Ana",
+                    recipientAlias = "Luis",
+                    message = "El conocimiento florece compartido.",
+                    treeRating = 5,
+                    createdAt = 1735000000000L,
+                    orderIndex = 0
+                )
+            ),
+            communityExchanges = listOf(
+                CommunityExchangeBackup(
+                    id = "ex_1",
+                    kind = "OFFER",
+                    bookTitle = "Ficciones",
+                    bookAuthor = "Jorge Luis Borges",
+                    preferredFormat = "EPUB",
+                    treeRating = 5,
+                    readerAlias = "Ana",
+                    isMine = true
+                )
+            )
+        )
+        val encoded = json.encodeToString(payload)
+        val decoded = json.decodeFromString<AlexandrinaBackupPayload>(encoded)
+        assertEquals(5, decoded.books[0].rating)
+        assertEquals(1, decoded.dedications.size)
+        assertEquals("Ana", decoded.dedications[0].senderAlias)
+        assertEquals(1, decoded.communityExchanges.size)
+        assertEquals("OFFER", decoded.communityExchanges[0].kind)
+
+        // Verify v1.2 payload without rating/dedications/exchanges decodes seamlessly
+        val legacyV12 = """{"version":1,"exportedAt":1700000000000,"books":[{"id":"old","fileName":"a.epub","fileSize":10,"title":"A","currentChapterIndex":0,"currentSentenceIndex":0,"currentAudioPositionMs":0,"progressPercent":12.0,"listenedSeconds":30,"lastOpenedAt":1700000000000}]}"""
+        val decodedOld = json.decodeFromString<AlexandrinaBackupPayload>(legacyV12)
+        assertEquals(0, decodedOld.books[0].rating)
+        assertEquals(0, decodedOld.dedications.size)
+        assertEquals(0, decodedOld.communityExchanges.size)
     }
 }

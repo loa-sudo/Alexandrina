@@ -31,7 +31,9 @@ data class BookEntity(
     val lastOpenedAt: Long = 0L,
     val isMissingFile: Boolean = false,
     val isSample: Boolean = false,
-    val description: String = ""
+    val description: String = "",
+    val rating: Int = 0, // 0 = sin calificar, 1..5 = árbol evolutivo (1 rama seca .. 5 frondoso)
+    val ratingPromptShown: Boolean = false
 )
 
 @Entity(
@@ -175,4 +177,45 @@ data class CustomFontEntity(
     val displayName: String,
     val filePath: String,
     val addedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "book_dedications",
+    foreignKeys = [
+        ForeignKey(
+            entity = BookEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["bookId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("bookId")]
+)
+data class BookDedicationEntity(
+    @PrimaryKey val id: String,
+    val bookId: String,
+    val senderAlias: String,
+    val recipientAlias: String,
+    val message: String,
+    val treeRating: Int = 0,
+    val createdAt: Long = System.currentTimeMillis(),
+    val orderIndex: Int = 0
+)
+
+@Entity(tableName = "community_exchanges")
+data class CommunityExchangeEntity(
+    @PrimaryKey val id: String,
+    val kind: String, // "REQUEST" | "OFFER"
+    val bookTitle: String,
+    val bookAuthor: String = "",
+    val preferredFormat: String = "EPUB",
+    val treeRating: Int = 0,
+    val offerOrSeekNote: String = "",
+    val dedicationPreview: String = "",
+    val readerAlias: String = "",
+    val contactInfo: String = "",
+    val linkedBookId: String? = null,
+    val isMine: Boolean = false,
+    val isFulfilled: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis()
 )
