@@ -484,7 +484,10 @@ object OnlineNeuralTtsClient {
                 return null
             }
             extractor.selectTrack(audioTrack)
-            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: run {
+                extractor.release()
+                return null
+            }
             var sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 24000
             var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
 

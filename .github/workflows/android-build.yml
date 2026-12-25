@@ -56,5 +56,5 @@ jobs:
             gh release create "$TAG" "Alexandrina-${TAG}.apk" \
               --latest \
               --title "Alexandrina ${TAG}" \
-              --notes "Versión ${TAG} de Alexandrina (Android nativo): voces neuronales en español en red con caché por capítulos para escucha offline + mejorador acústico local de 4 controles (sin F-Droid), nuevo emblema de cuervo lector estilo grabado clásico en crema hueso sobre rojo vino, calificación con árbol evolutivo de 1 a 5 ramas, menús simplificados de 4 pestañas con Historial en Biblioteca, páginas Ex Libris con cadena de dedicatorias y compartición descentralizada (.alexbook, archivo original + postal, QR Wi-Fi local y pestaña Comunidad para solicitudes e intercambios)."
+              --notes "Versión ${TAG} de Alexandrina (hotfix crítico de v1.3.0): corrige el cierre inmediato al abrir la app causado al renderizar el icono adaptativo XML (<inset>) en Jetpack Compose; ahora el emblema del cuervo usa directamente el sello PNG de alta resolución (ic_alexandrina_seal) en todos los tamaños. También añade verificación nula segura en el decodificador de audio neuronal y una prueba automática contra drawables XML incompatibles."
           fi

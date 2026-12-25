@@ -1,6 +1,7 @@
 package com.alexandrina.app.ui.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,22 +60,20 @@ fun AlexandrinaRavenBadge(
     size: Dp = 34.dp,
     modifier: Modifier = Modifier
 ) {
-    val useFullSeal = size >= 44.dp
+    // Use the raster PNG seal directly; Compose painterResource() crashes on <inset> XML drawables.
     Surface(
         shape = RoundedCornerShape(size * 0.28f),
         color = Color(0xFF9F1239),
         shadowElevation = if (size >= 48.dp) 4.dp else 1.dp,
         modifier = modifier.size(size)
     ) {
-        Icon(
-            painter = painterResource(
-                id = if (useFullSeal) R.drawable.ic_alexandrina_seal else R.drawable.ic_launcher_foreground
-            ),
+        Image(
+            painter = painterResource(id = R.drawable.ic_alexandrina_seal),
             contentDescription = "Alexandrina",
-            tint = Color.Unspecified,
+            contentScale = ContentScale.Fit,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(if (useFullSeal) (size * 0.08f) else 0.dp)
+                .padding(if (size >= 44.dp) size * 0.08f else size * 0.06f)
         )
     }
 }
